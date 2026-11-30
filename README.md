@@ -47,6 +47,7 @@ npx foxguard .
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/0sec-labs/0security/main/install.sh | bash   # current build, installed with 0security
+cargo install --git https://github.com/0sec-labs/0security foxguard --locked   # current build from source
 npx foxguard .                                      # zero install (published package, may lag)
 pipx install foxguard                               # prebuilt CLI from PyPI (may lag)
 curl -fsSL https://foxguard.dev/install.sh | sh     # prebuilt binary (macOS/Linux, may lag)
