@@ -24,7 +24,7 @@
   <a href="https://github.com/apps/foxguard-app/installations/new"><img src="https://img.shields.io/badge/GitHub_App-Install-2ea44f?logo=github" alt="Install GitHub App" /></a>
 </p>
 
-> **foxguard is now part of [0security](https://github.com/0sec-labs/0security).** It lives in [`crates/foxguard`](https://github.com/0sec-labs/0security/tree/main/crates/foxguard) there, and `0security scan` runs it as its first pass. To get both, run `curl -fsSL https://raw.githubusercontent.com/0sec-labs/0security/main/install.sh | bash`: it installs `0security` and `foxguard` side by side. You can also download `foxguard-<platform>` from a [0security release](https://github.com/0sec-labs/0security/releases). Current development happens in 0security, so the crates.io, npm and PyPI packages below may lag behind its releases. The GitHub Action and the pre-commit hook in this repository keep working.
+> **foxguard is now part of [0security](https://github.com/0sec-labs/0security).** It lives in [`crates/foxguard`](https://github.com/0sec-labs/0security/tree/main/crates/foxguard) there, and `0security scan` runs it as its first pass. To get both, run `curl -fsSL https://raw.githubusercontent.com/0sec-labs/0security/main/install.sh | bash`: it installs `0security` and `foxguard` side by side. You can also download `foxguard-<platform>` from a [0security release](https://github.com/0sec-labs/0security/releases). Current development happens in 0security, so the crates.io, npm and PyPI packages below may lag behind its releases. The GitHub App, the GitHub Action, the pre-commit hook and the VS Code extension are still maintained in this repository and keep working.
 
 ```sh
 npx foxguard .

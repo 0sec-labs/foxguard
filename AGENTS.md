@@ -1,6 +1,6 @@
 # AGENTS.md — foxguard
 
-> **Do not develop here.** foxguard's source of truth is `crates/foxguard` in https://github.com/0sec-labs/0security. Make code, rule, test and documentation changes there, and open issues and pull requests there. Changes made in this repository will not reach 0security and will drift from it. Only the repository's own packaging, release and GitHub Action/pre-commit files are maintained here for now.
+> **Do not develop here.** foxguard's source of truth is `crates/foxguard` in https://github.com/0sec-labs/0security. Make code, rule, test and documentation changes there, and open issues and pull requests there. Changes to the scanner source (`src/`, `rules/`, `tests/`) made in this repository will not reach 0security and will drift from it: that copy is already behind. What is maintained here for now is what 0security does not have yet: the GitHub App, the GitHub Action, the pre-commit hook, the VS Code extension, the editor plugins, the website and the packaging and release workflows.
 
 
 ## Brand note

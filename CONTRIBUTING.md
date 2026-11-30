@@ -1,6 +1,6 @@
 # Contributing to foxguard
 
-> **Development of foxguard moved to [0security](https://github.com/0sec-labs/0security).** The source is `crates/foxguard` there, and that repository is the one place where code, rules, tests, issues, pull requests and releases are handled. Please do not open pull requests or issues here: open them at https://github.com/0sec-labs/0security instead. This repository remains for the existing GitHub Action, the pre-commit hook and the packaging and release workflows of the standalone crates.io, npm and PyPI packages, until those move.
+> **Development of foxguard moved to [0security](https://github.com/0sec-labs/0security).** The source is `crates/foxguard` there, and that repository is the one place where code, rules, tests, issues, pull requests and releases are handled. Please do not open pull requests or issues here: open them at https://github.com/0sec-labs/0security instead. This repository still hosts what 0security does not have yet: the GitHub App, the GitHub Action, the pre-commit hook, the VS Code extension, the editor plugins, the website and the packaging and release workflows of the standalone crates.io, npm and PyPI packages. Its copy of the scanner source (`src/`, `rules/`, `tests/`) is no longer the source of truth and is behind the one in 0security.
 
 
 > Status: 2026-09-14. Living document.
