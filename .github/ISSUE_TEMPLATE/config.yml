@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a bug, request a feature or a rule (foxguard is now part of 0security)
+    url: https://github.com/0sec-labs/0security/issues/new
+    about: foxguard now lives in 0security (crates/foxguard). New issues are handled there, in one place, together with the rest of the product.

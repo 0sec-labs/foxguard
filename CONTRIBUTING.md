@@ -1,5 +1,8 @@
 # Contributing to foxguard
 
+> **Development of foxguard moved to [0security](https://github.com/0sec-labs/0security).** The source is `crates/foxguard` there, and that repository is the one place where code, rules, tests, issues, pull requests and releases are handled. Please do not open pull requests or issues here: open them at https://github.com/0sec-labs/0security instead. This repository remains for the existing GitHub Action, the pre-commit hook and the packaging and release workflows of the standalone crates.io, npm and PyPI packages, until those move.
+
+
 > Status: 2026-09-14. Living document.
 
 ## Adding a rule
