@@ -46,11 +46,14 @@ npx foxguard .
 ## Install
 
 ```sh
-npx foxguard .                                      # zero install
-pipx install foxguard                               # prebuilt CLI from PyPI
-curl -fsSL https://foxguard.dev/install.sh | sh     # prebuilt binary (macOS/Linux)
-cargo install foxguard                              # from source
+curl -fsSL https://raw.githubusercontent.com/0sec-labs/0security/main/install.sh | bash   # current build, installed with 0security
+npx foxguard .                                      # zero install (published package, may lag)
+pipx install foxguard                               # prebuilt CLI from PyPI (may lag)
+curl -fsSL https://foxguard.dev/install.sh | sh     # prebuilt binary (macOS/Linux, may lag)
+cargo install foxguard                              # from source (published crate, may lag)
 ```
+
+The first line installs `0security` and `foxguard` from the current 0security release. The other channels are the standalone packages published from this repository, which are not rebuilt for every 0security release.
 
 Standalone binary installers verify GitHub release binaries against `checksums.txt`. Release binaries also publish GitHub artifact attestations; use `gh attestation verify` for manual verification, or see [release provenance](docs/release-provenance.md).
 
