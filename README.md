@@ -17,14 +17,13 @@
 
 <p align="center">
   <a href="https://github.com/0sec-labs/foxguard/actions/workflows/ci.yml"><img src="https://github.com/0sec-labs/foxguard/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/0sec-labs/foxguard"><img src="https://img.shields.io/badge/foxguard-clean-3fb950" alt="foxguard: clean" /></a>
   <a href="https://crates.io/crates/foxguard"><img src="https://img.shields.io/crates/v/foxguard?color=d97706&label=crates.io" alt="crates.io" /></a>
   <a href="https://www.npmjs.com/package/foxguard"><img src="https://img.shields.io/npm/v/foxguard?color=d97706&label=npm" alt="npm" /></a>
   <a href="https://pypi.org/project/foxguard/"><img src="https://img.shields.io/pypi/v/foxguard?color=d97706&label=PyPI" alt="PyPI" /></a>
   <a href="https://github.com/apps/foxguard-app/installations/new"><img src="https://img.shields.io/badge/GitHub_App-Install-2ea44f?logo=github" alt="Install GitHub App" /></a>
 </p>
 
-> **foxguard is now part of [0security](https://github.com/0sec-labs/0security).** It lives in [`crates/foxguard`](https://github.com/0sec-labs/0security/tree/main/crates/foxguard) there, and `0security scan` runs it as its first pass. To get both, run `curl -fsSL https://raw.githubusercontent.com/0sec-labs/0security/main/install.sh | bash`: it installs `0security` and `foxguard` side by side. You can also download `foxguard-<platform>` from a [0security release](https://github.com/0sec-labs/0security/releases). Current development happens in 0security, so the crates.io, npm and PyPI packages below may lag behind its releases. The GitHub App, the GitHub Action, the pre-commit hook and the VS Code extension are still maintained in this repository and keep working.
+> **foxguard is now part of [0security](https://github.com/0sec-labs/0security)** (`packages/foxguard`). Development, issues and releases happen there; install both with the [0security installer](https://github.com/0sec-labs/0security). This repo keeps the GitHub App, GitHub Action, pre-commit hook and VS Code extension.
 
 ```sh
 npx foxguard .
@@ -36,7 +35,7 @@ npx foxguard .
 
 ## Why
 
-- <img height="14" src="https://raw.githubusercontent.com/0sec-labs/.github/main/profile/assets/icons/checklist.png" alt="">&nbsp; 200+ built-in rules across 13 source languages, plus config and manifest checks
+- <img height="14" src="https://raw.githubusercontent.com/0sec-labs/.github/main/profile/assets/icons/checklist.png" alt="">&nbsp; 200+ built-in rules across 13 source languages, plus FreeMarker and JSP template, config and manifest checks
 - <img height="14" src="https://raw.githubusercontent.com/0sec-labs/.github/main/profile/assets/icons/git-branch.png" alt="">&nbsp; Taint tracking for 14 languages, with cross-file analysis for Python, JavaScript, Go, Java, Ruby, PHP, C#, and Kotlin
 - <img height="14" src="https://raw.githubusercontent.com/0sec-labs/.github/main/profile/assets/icons/zap.png" alt="">&nbsp; Fast local and CI scans, with diff mode for “what did this branch add?”
 - <img height="14" src="https://raw.githubusercontent.com/0sec-labs/.github/main/profile/assets/icons/key.png" alt="">&nbsp; Secrets scanning, OSV-backed dependency scanning, and post-quantum crypto audit
