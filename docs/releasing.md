@@ -1,5 +1,33 @@
 # Releasing foxguard
 
+foxguard has two release lines:
+
+- `foxguard-vX.Y.Z`: the binaries that [0security](https://github.com/0sec-labs/0security) pins
+  (see [Pinned releases for 0security](#pinned-releases-for-0security)).
+- `vX.Y.Z`: the standalone packages (npm, PyPI, crates.io, VS Code extension, GitHub App image),
+  described under [Normal flow](#normal-flow).
+
+## Pinned releases for 0security
+
+0security does not compile foxguard. Its `deploy/foxguard.pin` names one `foxguard-vX.Y.Z`
+release from this repository and the SHA-256 of each asset; its release downloads those assets
+and refuses any whose checksum differs.
+
+1. Bump `version` in `Cargo.toml` (and `Cargo.lock`) on `main` through a pull request.
+2. Run the `Foxguard: Release` workflow (`.github/workflows/foxguard-release.yml`) from `main`
+   with tag `foxguard-v<that version>`. It is manual only and a dry run by default: the dry run
+   builds and verifies every binary exactly as a real run does and uploads them as workflow
+   artifacts. Run it again with `dry_run` off to publish.
+3. A real run publishes `foxguard-darwin-arm64`, `foxguard-linux-x64`, `foxguard-linux-arm64`,
+   `foxguard-windows-x64.exe`, `checksums.txt` and `checksums.txt.sigstore.json` (keyless cosign
+   signature of `checksums.txt`), with build-provenance attestations for every binary and the
+   checksum file. The Linux binaries are built in a glibc 2.28 image and must run on glibc 2.34
+   (Amazon Linux 2023) and newer. An existing tag is refused, and the release is never marked
+   "latest".
+4. In 0security, copy the release's `checksums.txt` into `deploy/foxguard.pin` in a pull request.
+
+`foxguard-v*` tags never match `v*`, so they do not start the package release below.
+
 ## Normal flow
 
 1. Write release notes at `docs/releases/vX.Y.Z.md` for the version to publish.
