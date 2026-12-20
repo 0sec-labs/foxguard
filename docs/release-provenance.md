@@ -49,6 +49,22 @@ grep '  foxguard-macos-aarch64$' checksums.txt
 shasum -a 256 foxguard-macos-aarch64
 ```
 
+### Pinned `foxguard-vX.Y.Z` releases
+
+The binaries 0security pins are published by `.github/workflows/foxguard-release.yml`. Verify
+them against that workflow:
+
+```sh
+gh attestation verify foxguard-linux-x64 \
+  --repo 0sec-labs/foxguard \
+  --signer-workflow 0sec-labs/foxguard/.github/workflows/foxguard-release.yml
+cosign verify-blob checksums.txt \
+  --bundle checksums.txt.sigstore.json \
+  --certificate-identity-regexp '^https://github.com/0sec-labs/foxguard/\.github/workflows/foxguard-release\.yml@' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+sha256sum --check --ignore-missing checksums.txt
+```
+
 ## Failure modes
 
 - If `checksums.txt` is missing or does not contain the selected binary, treat

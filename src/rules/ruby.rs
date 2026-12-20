@@ -1295,7 +1295,7 @@ mod tests {
             short.replace('\n', "\\n")
         );
         for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
+            if let Some(c) = node.named_child(i as u32) {
                 dump_tree(c, src, depth + 1);
             }
         }

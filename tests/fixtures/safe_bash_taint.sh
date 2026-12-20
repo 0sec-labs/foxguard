@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Negative fixture for the Bash taint engine. Every block either uses a literal
-# argument, has its taint killed by printf %q, or never lets the tainted value
-# reach a command-execution sink. No bash/taint-* rule may fire.
+# argument, has its taint killed by printf %q before a command-execution sink,
+# or never lets the tainted value reach a sink. No bash/taint-* rule may fire.
 
 # NEAR MISS: literal command, no expansion.
 eval "echo hello"
@@ -29,10 +29,6 @@ echo "$out"
 
 # NEAR MISS (path traversal): literal file path, no tainted input.
 cat /etc/hostname
-
-# NEAR MISS (path traversal): printf %q shell-quotes the parameter before cat.
-safe_path=$(printf '%q' "$1")
-cat "$safe_path"
 
 # NEAR MISS (SSRF): fixed URL, no request input reaches curl.
 curl -s https://status.example.com/health

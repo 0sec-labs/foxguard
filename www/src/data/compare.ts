@@ -5,7 +5,7 @@
 //   PHP, Rust, C#, Swift, Kotlin, Solidity, Haskell) plus config/infra targets; first-party
 //   taint for 14 languages (incl. C, Bash, Solidity, Scala, Apex) with cross-file
 //   taint for Python, JavaScript, Go, Java, Ruby, PHP, C#, and Kotlin; loads
-//   Semgrep/OpenGrep YAML via --rules; MIT OR Apache-2.0, free forever.
+//   Semgrep/OpenGrep YAML via --rules; Apache-2.0, free forever.
 //
 // Competitor facts were gathered from each vendor's official docs (2024-2026) and
 // are deliberately limited to widely-documented, defensible claims. Where a tier
@@ -262,7 +262,7 @@ export const coreRows: MatrixRow[] = [
   {
     capability: 'License',
     cells: {
-      foxguard: 'MIT OR Apache-2.0',
+      foxguard: 'Apache-2.0',
       semgrep: 'LGPL-2.1 (engine)',
       opengrep: 'LGPL-2.1',
       codeql: 'MIT queries / proprietary CLI',
@@ -377,7 +377,7 @@ export interface PricingRow {
 export const pricingRows: PricingRow[] = [
   {
     tool: 'foxguard',
-    license: 'MIT OR Apache-2.0',
+    license: 'Apache-2.0',
     cost: 'Free, forever',
     note: 'Open source. Every engine feature is free, with no accounts or token limits.',
   },

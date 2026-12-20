@@ -1,0 +1,44 @@
+// Original sample written for the foxguard precision corpus.
+plugins {
+    id 'java'
+    id 'maven-publish'
+}
+
+group = 'org.acme'
+version = '1.4.0'
+
+repositories {
+    maven {
+        url 'https://repo.example.internal/releases'
+        credentials {
+            username 'ci-publisher'
+            password 'Zx9fQ2mLp7vT'
+        }
+    }
+}
+
+publishing {
+    repositories {
+        maven {
+            url = 'https://repo.example.internal/snapshots'
+            credentials {
+                username = System.getenv('REPO_USER')
+                password = System.getenv('REPO_PASSWORD')
+            }
+        }
+    }
+}
+
+task gitRevision {
+    doLast {
+        def rev = "git rev-parse HEAD".execute().text.trim()
+        println "revision: ${rev}"
+    }
+}
+
+task runMigration {
+    doLast {
+        def target = project.findProperty('dbTarget') ?: 'local'
+        "./migrate.sh ${target}".execute()
+    }
+}

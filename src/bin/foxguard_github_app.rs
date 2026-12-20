@@ -2732,7 +2732,7 @@ mod tests {
     }
 
     fn signed_pull_request_headers(body: &[u8]) -> HeaderMap {
-        use hmac::Mac;
+        use hmac::{KeyInit, Mac};
 
         let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(b"test-webhook-secret")
             .expect("HMAC key should be accepted");
@@ -4695,7 +4695,7 @@ mod tests {
     }
 
     fn signed_installation_headers(body: &[u8], delivery: &str) -> HeaderMap {
-        use hmac::Mac;
+        use hmac::{KeyInit, Mac};
 
         let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(b"test-webhook-secret")
             .expect("HMAC key should be accepted");

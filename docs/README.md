@@ -13,6 +13,7 @@
 - [Agent and editor integration](./agent-editor-integration.md)
 - [Claude Code integration](./claude-code-integration.md)
 - [MCP server](./mcp-server.md)
+- [Terminal review](./terminal-review.md)
 - [Dependency scanning](./dependency-scanning.md)
 - [Finding contract](./finding-contract.md)
 - [Release provenance](./release-provenance.md)

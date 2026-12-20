@@ -1,7 +1,23 @@
 # AGENTS.md — foxguard
 
-> **Do not develop here.** foxguard's source of truth is `crates/foxguard` in https://github.com/0sec-labs/0security. Make code, rule, test and documentation changes there, and open issues and pull requests there. Changes to the scanner source (`src/`, `rules/`, `tests/`) made in this repository will not reach 0security and will drift from it: that copy is already behind. What is maintained here for now is what 0security does not have yet: the GitHub App, the GitHub Action, the pre-commit hook, the VS Code extension, the editor plugins, the website and the packaging and release workflows.
+This repository is the home of foxguard, the Rust static analysis scanner. Code, rules, tests, docs, issues, pull requests and releases all live here. [0security](https://github.com/0sec-labs/0security) does not compile foxguard: it pins a `foxguard-vX.Y.Z` release from this repository (`deploy/foxguard.pin` there) and verifies its checksums and attestations, which are tied to `.github/workflows/foxguard-release.yml` here. Keep that workflow's file name.
 
+## Layout
+
+- The crate is at the repository root: `Cargo.toml`, `Cargo.lock`, `build.rs`, `rust-toolchain.toml` (pinned compiler), `deny.toml`, `src/`, `rules/`, `tests/`, `vendor/`, `benchmarks/`, `schemas/`, `docs/`.
+- `src/github_app/` and `src/bin/foxguard_github_app.rs` are the hosted GitHub App, behind the `github-app` feature.
+- `action/` (GitHub Action), `packages/npm/`, `pyproject.toml` (PyPI wheels), `vscode-extension/`, `plugins/`, `www/` (foxguard.dev), `Dockerfile.github-app*`.
+
+## Commands
+
+- `bash scripts/ensure-rust.sh` installs the pinned toolchain.
+- `cargo build --locked`, `cargo test --locked` (a targeted `--test <name>` subset is fine locally; CI runs the full suite), `cargo clippy --locked --all-targets --all-features -- -D warnings`, `cargo fmt --all --check`.
+
+## Releases
+
+- `foxguard-vX.Y.Z`: binaries for 0security, published by the manual `foxguard-release.yml` workflow (dry run by default). Bump `Cargo.toml`/`Cargo.lock` first.
+- `vX.Y.Z`: the npm, PyPI, crates.io, VS Code and GitHub App image release (`workflow.yml`, `scripts/release.sh`, `docs/releasing.md`).
+- Never create tags or run a publishing release without an explicit request.
 
 ## Brand note
 

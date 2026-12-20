@@ -479,7 +479,7 @@ pub struct PqVulnerableCrypto;
 impl_rule! {
     PqVulnerableCrypto,
     id = "go/pq-vulnerable-crypto",
-    severity = Severity::High,
+    severity = Severity::Low,
     cwe = Some("CWE-327"),
     description = "Use of quantum-vulnerable cryptographic algorithm (RSA/ECDSA/ECDH/DSA/Ed25519)",
     language = Language::Go,

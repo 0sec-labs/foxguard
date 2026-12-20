@@ -1,6 +1,8 @@
 //! Pull request review posting for the GitHub App receiver.
 
-use crate::pr_policy::{PrPolicyEvaluation, PrPolicyNotEvaluated, PrPolicyReport};
+use crate::pr_policy::{
+    PrPolicyDecision, PrPolicyEvaluation, PrPolicyNotEvaluated, PrPolicyReport,
+};
 use crate::report::github_pr::COMMENT_MARKER;
 use crate::{Finding, Severity};
 use reqwest::Url;
@@ -974,7 +976,7 @@ fn check_run_payload(
     let annotation_count = annotations.len();
     let (conclusion, title, summary) = match policy {
         CheckRunPolicy::Evaluated(evaluation) => (
-            evaluation.report().decision.github_check_conclusion(),
+            github_check_conclusion(evaluation.report().decision),
             check_run_title(evaluation),
             check_run_summary(findings, annotation_count, evaluation.report()),
         ),
@@ -997,6 +999,15 @@ fn check_run_payload(
         }),
         annotation_count,
     )
+}
+
+/// GitHub check-run conclusion for a policy decision.
+fn github_check_conclusion(decision: PrPolicyDecision) -> &'static str {
+    match decision {
+        PrPolicyDecision::Pass => "success",
+        PrPolicyDecision::Neutral => "neutral",
+        PrPolicyDecision::Fail => "failure",
+    }
 }
 
 fn check_run_not_evaluated_summary(

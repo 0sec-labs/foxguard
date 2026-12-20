@@ -144,17 +144,6 @@ pub fn swift_taint_sources() -> Vec<NodeMatcher> {
     }]
 }
 
-/// The union of every Swift taint sink across all rules. Provided as a
-/// companion accessor to [`swift_taint_sources`] / [`swift_taint_sanitizers`];
-/// individual rules carry their own focused sink subset via the specs above.
-pub fn swift_taint_sinks() -> Vec<NodeMatcher> {
-    let mut sinks = sql_injection_spec().sinks;
-    sinks.extend(command_injection_spec().sinks);
-    sinks.extend(js_injection_spec().sinks);
-    sinks.extend(nsexpression_spec().sinks);
-    sinks
-}
-
 /// Sanitizers for Swift taint rules.
 ///
 /// The Swift engine is source-shape based and never consults

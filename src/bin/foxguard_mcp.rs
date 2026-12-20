@@ -513,6 +513,8 @@ fn diff_args(arguments: &Value) -> Result<DiffArgs, String> {
         codeql_base_db: optional_string(arguments, "codeql_base_db")?,
         codeql_head_db: optional_string(arguments, "codeql_head_db")?,
         no_builtins: optional_bool(arguments, "no_builtins")?,
+        staged: false,
+        changed_files_from: None,
         output: None,
         github_pr: None,
         pr_security_policy: PrSecurityPolicyArgs::default(),

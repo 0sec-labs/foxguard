@@ -1,0 +1,163 @@
+name: "Foxguard: Release"
+
+# Build the Foxguard scanner on each platform and, on a real run, publish it as a GitHub Release
+# (tag foxguard-vX.Y.Z) with checksums, a build-provenance attestation and a keyless signature.
+# 0security does not compile Foxguard: its deploy/foxguard.pin names one of these releases, and its
+# release downloads the pinned assets and verifies each against the SHA-256 in that file.
+#
+# The foxguard-v prefix is deliberate: these tags never match `v*`, so workflow.yml (the npm, crates.io
+# and VS Code Marketplace release) does not run for them.
+#
+# Manual only (workflow_dispatch). Dry run is the default: it builds and verifies every binary exactly as a
+# real run does, uploads them as workflow artifacts, and publishes nothing.
+#
+# To cut a Foxguard release:
+#   1. Bump `version` in Cargo.toml (and Cargo.lock) on main.
+#   2. Run this workflow with tag foxguard-v<that version> and dry_run off, from main.
+#   3. In 0sec-labs/0security, copy the release's checksums.txt into deploy/foxguard.pin (`tag ...` and one
+#      `sha256 <hex> <asset>` line per asset) in a pull request. Verify provenance with:
+#        gh attestation verify <file> --repo 0sec-labs/foxguard --signer-workflow 0sec-labs/foxguard/.github/workflows/foxguard-release.yml
+# Keep this file name: 0security verifies attestations against this exact workflow path.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, foxguard-v<version in Cargo.toml> (e.g. foxguard-v0.15.0)"
+        required: true
+      dry_run:
+        description: "Build and verify without publishing"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: foxguard-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build ${{ matrix.asset }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            asset: foxguard-darwin-arm64
+          - os: ubuntu-latest
+            asset: foxguard-linux-x64
+          - os: ubuntu-24.04-arm
+            asset: foxguard-linux-arm64
+          # Kept while 0security's release still stages four platforms (its npm launcher has a win32 package).
+          - os: windows-latest
+            asset: foxguard-windows-x64.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The tag matches the crate version
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$TAG" | grep -Eq '^foxguard-v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::$TAG is not foxguard-vX.Y.Z"; exit 1; }
+          crate="$(awk -F'"' '/^version *=/ { print $2; exit }' Cargo.toml)"
+          [ "$TAG" = "foxguard-v$crate" ] || { echo "::error::$TAG does not match Cargo.toml version $crate; bump the crate first"; exit 1; }
+      - name: Build Foxguard
+        # The toolchain is pinned in rust-toolchain.toml, and the Linux binaries are built in a glibc 2.28
+        # image (0sec-labs/0security#1011) that fails the build above glibc 2.34.
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-bin
+          case "${{ matrix.asset }}" in
+            *-linux-*)
+              bash scripts/build-foxguard-linux-compat.sh "dist-bin/${{ matrix.asset }}"
+              ;;
+            *)
+              bash scripts/ensure-rust.sh
+              cargo build --release --locked --bin foxguard
+              ext=""; case "${{ matrix.asset }}" in *.exe) ext=".exe" ;; esac
+              cp "target/release/foxguard${ext}" "dist-bin/${{ matrix.asset }}"
+              ;;
+          esac
+          reported="$("dist-bin/${{ matrix.asset }}" --version)"
+          echo "${{ matrix.asset }} --version: $reported"
+          case "${reported%$'\r'}" in "foxguard ${TAG#foxguard-v}") ;; *) echo "::error::binary reports '$reported', expected version ${TAG#foxguard-v}"; exit 1 ;; esac
+        env:
+          TAG: ${{ inputs.tag }}
+      - name: Prove the Linux binary runs on the supported distributions
+        # Start Foxguard and scan a fixture inside each supported base image; the runner's own glibc hides a
+        # too-new binary.
+        if: startsWith(matrix.asset, 'foxguard-linux-')
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/check-glibc-baseline.sh "dist-bin/${{ matrix.asset }}"
+          bash scripts/verify-foxguard-containers.sh "dist-bin/${{ matrix.asset }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.asset }}
+          path: dist-bin/${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: publish foxguard release
+    needs: [build]
+    # Only a real run from main publishes. A dry run, or a run from any other ref, stops after the build.
+    if: ${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist-bin
+          merge-multiple: true
+      - name: Write checksums.txt
+        run: |
+          set -euo pipefail
+          cd dist-bin
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 4
+          sha256sum foxguard-darwin-arm64 foxguard-linux-x64 foxguard-linux-arm64 foxguard-windows-x64.exe > checksums.txt
+          cat checksums.txt
+          sha256sum --check checksums.txt
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist-bin/foxguard-darwin-arm64
+            dist-bin/foxguard-linux-x64
+            dist-bin/foxguard-linux-arm64
+            dist-bin/foxguard-windows-x64.exe
+            dist-bin/checksums.txt
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign checksums (keyless)
+        run: cosign sign-blob --yes --bundle dist-bin/checksums.txt.sigstore.json dist-bin/checksums.txt
+      - name: Create the GitHub Release
+        # Never the repository's "latest" release: that stays the vX.Y.Z release that the GitHub Action, npm
+        # and PyPI packages resolve (their asset names differ). An existing tag is refused, so a published
+        # Foxguard release is never overwritten (0security's pin file relies on that).
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "::error::$TAG already exists; bump the crate version for a new Foxguard release"; exit 1
+          fi
+          gh release create "$TAG" \
+            dist-bin/foxguard-darwin-arm64 dist-bin/foxguard-linux-x64 dist-bin/foxguard-linux-arm64 dist-bin/foxguard-windows-x64.exe \
+            dist-bin/checksums.txt dist-bin/checksums.txt.sigstore.json \
+            --repo "${{ github.repository }}" --target "$GITHUB_SHA" --title "$TAG" --latest=false \
+            --notes "Foxguard scanner built at $GITHUB_SHA. Pinned by 0security's deploy/foxguard.pin; verify with gh attestation verify."

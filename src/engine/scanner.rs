@@ -1,4 +1,7 @@
-use crate::rules::cross_file::{CrossFileSummaryMap, FunctionTaintSummary};
+use crate::rules::cross_file::{
+    build_sibling_name_index, name_referenced_siblings, referenced_names, CrossFileSummaryMap,
+    FunctionTaintSummary, SiblingNameIndex,
+};
 use crate::rules::csharp_taint;
 use crate::rules::go_taint::{self, go_aliases_from_tree};
 use crate::rules::java_taint;
@@ -19,7 +22,8 @@ use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 /// A normalized taint-runner signature. Every per-language batched taint
@@ -213,6 +217,9 @@ pub struct ScanStats {
     pub files_ignored: usize,
     pub unsupported_files: usize,
     pub noise_files: usize,
+    /// Hidden directories (VCS/editor/tool metadata, caches) pruned without
+    /// being walked; their files are not part of `files_discovered`.
+    pub skipped_hidden_dirs: usize,
     pub too_large_files: usize,
     pub metadata_error_files: usize,
     pub binary_files: usize,
@@ -257,6 +264,7 @@ impl ScanStats {
         self.files_ignored += other.files_ignored;
         self.unsupported_files += other.unsupported_files;
         self.noise_files += other.noise_files;
+        self.skipped_hidden_dirs += other.skipped_hidden_dirs;
         self.too_large_files += other.too_large_files;
         self.metadata_error_files += other.metadata_error_files;
         self.binary_files += other.binary_files;
@@ -268,7 +276,7 @@ impl ScanStats {
     }
 
     pub fn skipped_summary(&self) -> Option<String> {
-        if self.files_skipped == 0 {
+        if self.files_skipped == 0 && self.skipped_hidden_dirs == 0 {
             return None;
         }
 
@@ -283,6 +291,17 @@ impl ScanStats {
         push_count(&mut parts, self.minified_files, "minified");
         push_count(&mut parts, self.parse_error_files, "parse error");
         push_count(&mut parts, self.timed_out_files, "timed out");
+        if self.skipped_hidden_dirs > 0 {
+            parts.push(format!(
+                "{} hidden metadata/cache dir{} not scanned",
+                self.skipped_hidden_dirs,
+                if self.skipped_hidden_dirs == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            ));
+        }
 
         Some(parts.join(", "))
     }
@@ -421,6 +440,11 @@ pub struct PathExcludeMatcher {
 }
 
 impl PathExcludeMatcher {
+    /// True when no pattern excludes anything.
+    pub fn is_empty(&self) -> bool {
+        self.prefixes.is_empty() && self.globset.is_none() && self.directory_globset.is_none()
+    }
+
     pub fn new(patterns: &[String]) -> Result<Self, String> {
         if patterns.is_empty() {
             return Ok(Self::default());
@@ -622,6 +646,8 @@ pub fn detect_language(path: &Path) -> Option<Language> {
         "dart" => Some(Language::Dart),
         "hs" | "lhs" | "hsc" => Some(Language::Haskell),
         "groovy" | "gradle" | "gvy" | "gy" | "gsh" => Some(Language::Groovy),
+        "ftl" | "ftlh" | "ftlx" => Some(Language::Freemarker),
+        "jsp" | "jspf" | "tag" => Some(Language::Jsp),
         _ => None,
     }
 }
@@ -649,6 +675,12 @@ pub fn scan_directory_with_notices(
     let mut phase = Instant::now();
     let (files, stats) = collect_scan_files(root_path, scan_root, excludes, &mut discovery_notices);
     timing_mark("directory walk", &mut phase);
+    // The Java files are the whole project only for a full walk of a directory with no exclusion
+    // and no traversal error; a single file or an explicit list (`--changed-files-from`, `--diff`)
+    // sees only what it names.
+    let index_complete = !root_path.is_file()
+        && stats.walk_errors == 0
+        && excludes.is_none_or(PathExcludeMatcher::is_empty);
     let (result, mut notices) = scan_files(
         scan_root,
         files,
@@ -656,6 +688,7 @@ pub fn scan_directory_with_notices(
         max_file_size,
         stats,
         super::budget::file_timeout(),
+        index_complete,
     );
     notices.extend(discovery_notices);
     (result, notices)
@@ -698,6 +731,7 @@ pub fn scan_paths_with_root_with_notices(
         max_file_size,
         stats,
         super::budget::file_timeout(),
+        false,
     )
 }
 
@@ -722,19 +756,32 @@ fn collect_scan_files(
         return (files, stats);
     }
 
+    // Hidden directories such as `.github/` hold CI scripts that run with
+    // secrets, so they are walked; only metadata/cache dirs are pruned (and
+    // counted).
+    let pruned_hidden_dirs = Arc::new(AtomicUsize::new(0));
     let mut walker = WalkBuilder::new(root_path);
-    walker.follow_links(false).hidden(true).git_ignore(true);
-    if let Some(excludes) = excludes {
-        let excludes = excludes.clone();
+    walker.follow_links(false).hidden(false).git_ignore(true);
+    {
+        let excludes = excludes.cloned();
         let scan_root = scan_root.to_path_buf();
+        let pruned = Arc::clone(&pruned_hidden_dirs);
         walker.filter_entry(move |entry| {
-            !entry.file_type().is_some_and(|kind| kind.is_dir())
-                || !excludes.is_excluded_directory(
+            if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                return true;
+            }
+            if entry.depth() > 0 && is_hidden_non_source_dir(&entry.file_name().to_string_lossy()) {
+                pruned.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            !excludes.as_ref().is_some_and(|excludes| {
+                excludes.is_excluded_directory(
                     entry
                         .path()
                         .strip_prefix(&scan_root)
                         .unwrap_or(entry.path()),
                 )
+            })
         });
     }
 
@@ -761,6 +808,7 @@ fn collect_scan_files(
         );
     }
 
+    stats.skipped_hidden_dirs = pruned_hidden_dirs.load(Ordering::Relaxed);
     (files, stats)
 }
 
@@ -800,29 +848,65 @@ fn collect_scan_file(
     files.push((path, language));
 }
 
-/// Check if a file path is in a directory that typically contains
-/// test fixtures, vendored code, or generated assets.
-fn is_noise_path(path: &Path) -> bool {
-    let path_str = path.to_string_lossy();
-    let noise_dirs = [
-        "/vendor/",
-        "/node_modules/",
-        "/__fixtures__/",
-        "/__mocks__/",
-        "/__tests__/",
-        "/__snapshots__/",
-        "/dist/",
-        "/build/",
-        "/.next/",
-        "/coverage/",
-        "/.cache/",
-        "/spec/",
-        "/stubs/",
-        "/generated/",
-        "/gen/",
-    ];
-    for dir in &noise_dirs {
-        if path_str.contains(dir) {
+/// Directory names whose contents are treated as test fixtures, vendored
+/// code or generated assets.
+const NOISE_DIRS: &[&str] = &[
+    "vendor",
+    "node_modules",
+    "__fixtures__",
+    "__mocks__",
+    "__tests__",
+    "__snapshots__",
+    "dist",
+    "build",
+    ".next",
+    "coverage",
+    ".cache",
+    "spec",
+    "stubs",
+    "generated",
+    "gen",
+];
+
+/// VCS and editor/tool metadata directories; never source.
+const METADATA_DIRS: &[&str] = &[".git", ".hg", ".svn", ".bzr", ".idea", ".vscode"];
+
+/// Hidden directories the walker prunes: metadata dirs plus the hidden
+/// entries of `NOISE_DIRS` (`.next`, `.cache`). Other hidden dirs, notably
+/// `.github/`, are scanned.
+fn is_hidden_non_source_dir(name: &str) -> bool {
+    METADATA_DIRS.contains(&name) || (name.starts_with('.') && NOISE_DIRS.contains(&name))
+}
+
+/// Path of `path` below `scan_root`, so ancestors of the scan root (a CI
+/// checkout under `/.../build/`, a clone under `~/.cache/`) never count.
+/// Falls back to the canonical form of both, then to the path itself.
+fn path_below_scan_root(path: &Path, scan_root: &Path) -> PathBuf {
+    if let Ok(rel) = path.strip_prefix(scan_root) {
+        return rel.to_path_buf();
+    }
+    if let (Ok(p), Ok(r)) = (path.canonicalize(), scan_root.canonicalize()) {
+        if let Ok(rel) = p.strip_prefix(&r) {
+            return rel.to_path_buf();
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Check if a file lives in a directory (below `scan_root`) that typically
+/// contains test fixtures, vendored code, or generated assets. Only the
+/// directories between the scan root and the file are considered.
+fn is_noise_path(path: &Path, scan_root: &Path) -> bool {
+    let relative = path_below_scan_root(path, scan_root);
+    if let Some(parent) = relative.parent() {
+        let in_noise_dir = parent.components().any(|component| match component {
+            std::path::Component::Normal(name) => {
+                let name = name.to_string_lossy();
+                NOISE_DIRS.contains(&name.as_ref())
+            }
+            _ => false,
+        });
+        if in_noise_dir {
             return true;
         }
     }
@@ -831,26 +915,18 @@ fn is_noise_path(path: &Path) -> bool {
         .file_name()
         .map(|n| n.to_string_lossy())
         .unwrap_or_default();
-    if name.contains(".min.") {
-        return true;
-    }
-    false
+    name.contains(".min.")
 }
 
 const MIN_SIZE_FOR_MINIFY_CHECK: usize = 2000;
-const MAX_FIRST_LINE_LEN: usize = 1000;
 const MAX_AVG_LINE_LEN: usize = 300;
 
 fn is_minified(source: &str) -> bool {
     if source.len() < MIN_SIZE_FOR_MINIFY_CHECK {
         return false;
     }
-    if let Some(first_newline) = source.find('\n') {
-        if first_newline > MAX_FIRST_LINE_LEN {
-            return true;
-        }
-    } else {
-        return source.len() > MIN_SIZE_FOR_MINIFY_CHECK;
+    if !source.contains('\n') {
+        return true;
     }
     let line_count = source.bytes().filter(|b| *b == b'\n').count().max(1);
     let avg_line_len = source.len() / line_count;
@@ -1043,6 +1119,8 @@ pub(crate) fn comment_markers(language: Language) -> &'static [&'static str] {
         Language::Apex | Language::Dart => &["//", "/*"],
         Language::Clojure => &[";"],
         Language::Html | Language::Xml => &["<!--"],
+        Language::Freemarker => &["<#--"],
+        Language::Jsp => &["<%--"],
         Language::Haskell => &["--"],
         // Regex-mode rules run against raw text with no guaranteed comment syntax.
         // Use `#` as a safe fallback (it works for most config/script files).
@@ -1084,10 +1162,12 @@ fn scan_files(
     max_file_size: u64,
     mut stats: ScanStats,
     file_budget: Option<std::time::Duration>,
+    index_complete: bool,
 ) -> (ScanResult, Vec<String>) {
     let start = Instant::now();
     let mut phase = Instant::now();
     let warnings = Mutex::new(Vec::new());
+    let supported_file_count = files.len();
     let secret_thresholds = registry.secret_thresholds();
 
     let mut taint_specs_by_lang: HashMap<Language, Vec<crate::rules::RegistryTaintSpec>> =
@@ -1132,7 +1212,7 @@ fn scan_files(
     // Build a per-language file index in a single pass over the file list.
     let mut files_by_lang: HashMap<Language, Vec<&(PathBuf, Language)>> = HashMap::new();
     for entry in &files {
-        if !is_noise_path(&entry.0) {
+        if !is_noise_path(&entry.0, scan_root) {
             files_by_lang.entry(entry.1).or_default().push(entry);
         }
     }
@@ -1755,18 +1835,12 @@ fn scan_files(
                 // order) of the siblings that currently define it. A file only
                 // depends on siblings defining a name it invokes (resolution
                 // is name-based), not on every same-package sibling.
-                let mut name_index: HashMap<&Path, HashMap<&str, Vec<usize>>> = HashMap::new();
-                for (dir, siblings) in &dir_index {
-                    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
-                    for (pos, sibling) in siblings.iter().enumerate() {
-                        if let Some(summaries) = snapshot.get(sibling) {
-                            for s in summaries {
-                                by_name.entry(s.name.as_str()).or_default().push(pos);
-                            }
-                        }
-                    }
-                    name_index.insert(dir.as_path(), by_name);
-                }
+                let name_index: HashMap<&Path, SiblingNameIndex<'_>> = dir_index
+                    .iter()
+                    .map(|(dir, siblings)| {
+                        (dir.as_path(), build_sibling_name_index(siblings, &snapshot))
+                    })
+                    .collect();
                 // Every file composes against the immutable snapshot, so the
                 // per-file work is independent: compute it in parallel, then
                 // merge sequentially in file order (identical to the former
@@ -1784,20 +1858,8 @@ fn scan_files(
                             // Dependencies: siblings (excluding self) defining an
                             // invoked name, kept in sibling order so the
                             // first-match lookup is unchanged.
-                            let mut positions: Vec<usize> = invoked
-                                .iter()
-                                .filter_map(|name| by_name.get(name.as_str()))
-                                .flatten()
-                                .copied()
-                                .collect();
-                            positions.sort_unstable();
-                            positions.dedup();
-                            let same_package_paths: Vec<PathBuf> = positions
-                                .into_iter()
-                                .map(|pos| &siblings[pos])
-                                .filter(|p| **p != canonical)
-                                .cloned()
-                                .collect();
+                            let same_package_paths =
+                                name_referenced_siblings(siblings, by_name, invoked, &canonical);
                             if same_package_paths.is_empty() {
                                 return None;
                             }
@@ -1891,6 +1953,7 @@ fn scan_files(
                     None,
                     &ruby_rule_specs,
                 );
+                let referenced = referenced_names(tree.root_node(), &source);
                 let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
                 Some((
                     path.clone(),
@@ -1903,11 +1966,14 @@ fn scan_files(
                         tree_leases: None,
                     },
                     summaries,
+                    referenced,
                 ))
             })
             .collect();
         let mut ruby_summaries = CrossFileSummaryMap::new();
-        for (path, prepared, file_summaries) in prepared_ruby {
+        let mut ruby_referenced: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+        for (path, prepared, file_summaries, referenced) in prepared_ruby {
+            ruby_referenced.insert(prepared.canonical_path.clone(), referenced);
             if !file_summaries.is_empty() {
                 ruby_summaries.insert(prepared.canonical_path.clone(), file_summaries);
             }
@@ -1953,23 +2019,25 @@ fn scan_files(
             let mut dirty: Option<std::collections::HashSet<PathBuf>> = None;
             for _round in 0..MAX_MULTIHOP_ROUNDS {
                 let snapshot = ruby_summaries.clone();
+                // Per directory: summary name -> positions of the siblings defining it.
+                let name_index: HashMap<&Path, SiblingNameIndex<'_>> = dir_index
+                    .iter()
+                    .map(|(dir, siblings)| {
+                        (dir.as_path(), build_sibling_name_index(siblings, &snapshot))
+                    })
+                    .collect();
                 let composed_by_file: Vec<Option<(PathBuf, Vec<FunctionTaintSummary>)>> =
                     ruby_files
                         .par_iter()
                         .map(|(path, _)| {
                             let stored = prepared_files.get(path)?;
                             let canonical = stored.canonical_path.clone();
-                            let same_package_paths: Vec<PathBuf> = path
-                                .parent()
-                                .and_then(|dir| dir_index.get(dir))
-                                .map(|siblings| {
-                                    siblings
-                                        .iter()
-                                        .filter(|p| **p != canonical)
-                                        .cloned()
-                                        .collect()
-                                })
-                                .unwrap_or_default();
+                            let dir = path.parent()?;
+                            let siblings = dir_index.get(dir)?;
+                            let by_name = name_index.get(dir)?;
+                            let referenced = ruby_referenced.get(&canonical)?;
+                            let same_package_paths =
+                                name_referenced_siblings(siblings, by_name, referenced, &canonical);
                             if same_package_paths.is_empty() {
                                 return None;
                             }
@@ -2063,6 +2131,7 @@ fn scan_files(
                     None,
                     &php_rule_specs,
                 );
+                let referenced = referenced_names(tree.root_node(), &source);
                 let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
                 Some((
                     path.clone(),
@@ -2075,11 +2144,14 @@ fn scan_files(
                         tree_leases: None,
                     },
                     summaries,
+                    referenced,
                 ))
             })
             .collect();
         let mut php_summaries = CrossFileSummaryMap::new();
-        for (path, prepared, file_summaries) in prepared_php {
+        let mut php_referenced: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+        for (path, prepared, file_summaries, referenced) in prepared_php {
+            php_referenced.insert(prepared.canonical_path.clone(), referenced);
             if !file_summaries.is_empty() {
                 php_summaries.insert(prepared.canonical_path.clone(), file_summaries);
             }
@@ -2125,22 +2197,24 @@ fn scan_files(
             let mut dirty: Option<std::collections::HashSet<PathBuf>> = None;
             for _round in 0..MAX_MULTIHOP_ROUNDS {
                 let snapshot = php_summaries.clone();
+                // Per directory: summary name -> positions of the siblings defining it.
+                let name_index: HashMap<&Path, SiblingNameIndex<'_>> = dir_index
+                    .iter()
+                    .map(|(dir, siblings)| {
+                        (dir.as_path(), build_sibling_name_index(siblings, &snapshot))
+                    })
+                    .collect();
                 let composed_by_file: Vec<Option<(PathBuf, Vec<FunctionTaintSummary>)>> = php_files
                     .par_iter()
                     .map(|(path, _)| {
                         let stored = prepared_files.get(path)?;
                         let canonical = stored.canonical_path.clone();
-                        let same_package_paths: Vec<PathBuf> = path
-                            .parent()
-                            .and_then(|dir| dir_index.get(dir))
-                            .map(|siblings| {
-                                siblings
-                                    .iter()
-                                    .filter(|p| **p != canonical)
-                                    .cloned()
-                                    .collect()
-                            })
-                            .unwrap_or_default();
+                        let dir = path.parent()?;
+                        let siblings = dir_index.get(dir)?;
+                        let by_name = name_index.get(dir)?;
+                        let referenced = php_referenced.get(&canonical)?;
+                        let same_package_paths =
+                            name_referenced_siblings(siblings, by_name, referenced, &canonical);
                         if same_package_paths.is_empty() {
                             return None;
                         }
@@ -2234,6 +2308,7 @@ fn scan_files(
                     None,
                     &csharp_rule_specs,
                 );
+                let referenced = referenced_names(tree.root_node(), &source);
                 let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
                 Some((
                     path.clone(),
@@ -2246,11 +2321,14 @@ fn scan_files(
                         tree_leases: None,
                     },
                     summaries,
+                    referenced,
                 ))
             })
             .collect();
         let mut csharp_summaries = CrossFileSummaryMap::new();
-        for (path, prepared, file_summaries) in prepared_csharp {
+        let mut csharp_referenced: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+        for (path, prepared, file_summaries, referenced) in prepared_csharp {
+            csharp_referenced.insert(prepared.canonical_path.clone(), referenced);
             if !file_summaries.is_empty() {
                 csharp_summaries.insert(prepared.canonical_path.clone(), file_summaries);
             }
@@ -2295,23 +2373,25 @@ fn scan_files(
             let mut dirty: Option<std::collections::HashSet<PathBuf>> = None;
             for _round in 0..MAX_MULTIHOP_ROUNDS {
                 let snapshot = csharp_summaries.clone();
+                // Per directory: summary name -> positions of the siblings defining it.
+                let name_index: HashMap<&Path, SiblingNameIndex<'_>> = dir_index
+                    .iter()
+                    .map(|(dir, siblings)| {
+                        (dir.as_path(), build_sibling_name_index(siblings, &snapshot))
+                    })
+                    .collect();
                 let composed_by_file: Vec<Option<(PathBuf, Vec<FunctionTaintSummary>)>> =
                     csharp_files
                         .par_iter()
                         .map(|(path, _)| {
                             let stored = prepared_files.get(path)?;
                             let canonical = stored.canonical_path.clone();
-                            let same_package_paths: Vec<PathBuf> = path
-                                .parent()
-                                .and_then(|dir| dir_index.get(dir))
-                                .map(|siblings| {
-                                    siblings
-                                        .iter()
-                                        .filter(|p| **p != canonical)
-                                        .cloned()
-                                        .collect()
-                                })
-                                .unwrap_or_default();
+                            let dir = path.parent()?;
+                            let siblings = dir_index.get(dir)?;
+                            let by_name = name_index.get(dir)?;
+                            let referenced = csharp_referenced.get(&canonical)?;
+                            let same_package_paths =
+                                name_referenced_siblings(siblings, by_name, referenced, &canonical);
                             if same_package_paths.is_empty() {
                                 return None;
                             }
@@ -2405,6 +2485,7 @@ fn scan_files(
                     None,
                     &kotlin_rule_specs,
                 );
+                let referenced = referenced_names(tree.root_node(), &source);
                 let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
                 Some((
                     path.clone(),
@@ -2417,11 +2498,14 @@ fn scan_files(
                         tree_leases: None,
                     },
                     summaries,
+                    referenced,
                 ))
             })
             .collect();
         let mut kotlin_summaries = CrossFileSummaryMap::new();
-        for (path, prepared, file_summaries) in prepared_kotlin {
+        let mut kotlin_referenced: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+        for (path, prepared, file_summaries, referenced) in prepared_kotlin {
+            kotlin_referenced.insert(prepared.canonical_path.clone(), referenced);
             if !file_summaries.is_empty() {
                 kotlin_summaries.insert(prepared.canonical_path.clone(), file_summaries);
             }
@@ -2467,23 +2551,25 @@ fn scan_files(
             let mut dirty: Option<std::collections::HashSet<PathBuf>> = None;
             for _round in 0..MAX_MULTIHOP_ROUNDS {
                 let snapshot = kotlin_summaries.clone();
+                // Per directory: summary name -> positions of the siblings defining it.
+                let name_index: HashMap<&Path, SiblingNameIndex<'_>> = dir_index
+                    .iter()
+                    .map(|(dir, siblings)| {
+                        (dir.as_path(), build_sibling_name_index(siblings, &snapshot))
+                    })
+                    .collect();
                 let composed_by_file: Vec<Option<(PathBuf, Vec<FunctionTaintSummary>)>> =
                     kotlin_files
                         .par_iter()
                         .map(|(path, _)| {
                             let stored = prepared_files.get(path)?;
                             let canonical = stored.canonical_path.clone();
-                            let same_package_paths: Vec<PathBuf> = path
-                                .parent()
-                                .and_then(|dir| dir_index.get(dir))
-                                .map(|siblings| {
-                                    siblings
-                                        .iter()
-                                        .filter(|p| **p != canonical)
-                                        .cloned()
-                                        .collect()
-                                })
-                                .unwrap_or_default();
+                            let dir = path.parent()?;
+                            let siblings = dir_index.get(dir)?;
+                            let by_name = name_index.get(dir)?;
+                            let referenced = kotlin_referenced.get(&canonical)?;
+                            let same_package_paths =
+                                name_referenced_siblings(siblings, by_name, referenced, &canonical);
                             if same_package_paths.is_empty() {
                                 return None;
                             }
@@ -2564,7 +2650,7 @@ fn scan_files(
     let go_dir_index: HashMap<PathBuf, Vec<PathBuf>> = if has_go_cross_file {
         let mut index: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
         for (path, lang) in &files {
-            if matches!(lang, Language::Go) && !is_noise_path(path) {
+            if matches!(lang, Language::Go) && !is_noise_path(path, scan_root) {
                 if let Some(dir) = path.parent() {
                     let canonical = prepared_files
                         .get(path)
@@ -2579,13 +2665,28 @@ fn scan_files(
         HashMap::new()
     };
 
+    // Project-wide Java type and field index, so the flow checks can read a
+    // `static final` constant declared in another file of the scan.
+    let java_index: Option<std::sync::Arc<crate::rules::java_index::JavaProjectIndex>> =
+        if java_files.len() > 1 {
+            let paths: Vec<PathBuf> = java_files.iter().map(|(p, _)| p.clone()).collect();
+            // A Java file dropped as noise (vendor, generated, build...) is not indexed either.
+            let all_java = files.iter().filter(|(_, l)| *l == Language::Java).count();
+            let index = crate::rules::java_index::JavaProjectIndex::build(&paths, max_file_size)
+                .with_complete(index_complete && all_java == java_files.len());
+            timing_mark("java project index", &mut phase);
+            Some(std::sync::Arc::new(index))
+        } else {
+            None
+        };
+
     // Build a directory→files index for Java same-package resolution.
     // All Java files in the same directory are treated as the same package
     // (a proxy for the `package` declaration), mirroring the Go index above.
     let java_dir_index: HashMap<PathBuf, Vec<PathBuf>> = if has_java_cross_file {
         let mut index: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
         for (path, lang) in &files {
-            if matches!(lang, Language::Java) && !is_noise_path(path) {
+            if matches!(lang, Language::Java) && !is_noise_path(path, scan_root) {
                 if let Some(dir) = path.parent() {
                     let canonical = prepared_files
                         .get(path)
@@ -2606,7 +2707,7 @@ fn scan_files(
     let ruby_dir_index: HashMap<PathBuf, Vec<PathBuf>> = if has_ruby_cross_file {
         let mut index: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
         for (path, lang) in &files {
-            if matches!(lang, Language::Ruby) && !is_noise_path(path) {
+            if matches!(lang, Language::Ruby) && !is_noise_path(path, scan_root) {
                 if let Some(dir) = path.parent() {
                     let canonical = prepared_files
                         .get(path)
@@ -2628,7 +2729,7 @@ fn scan_files(
     let php_dir_index: HashMap<PathBuf, Vec<PathBuf>> = if has_php_cross_file {
         let mut index: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
         for (path, lang) in &files {
-            if matches!(lang, Language::Php) && !is_noise_path(path) {
+            if matches!(lang, Language::Php) && !is_noise_path(path, scan_root) {
                 if let Some(dir) = path.parent() {
                     let canonical = prepared_files
                         .get(path)
@@ -2649,7 +2750,7 @@ fn scan_files(
     let csharp_dir_index: HashMap<PathBuf, Vec<PathBuf>> = if has_csharp_cross_file {
         let mut index: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
         for (path, lang) in &files {
-            if matches!(lang, Language::CSharp) && !is_noise_path(path) {
+            if matches!(lang, Language::CSharp) && !is_noise_path(path, scan_root) {
                 if let Some(dir) = path.parent() {
                     let canonical = prepared_files
                         .get(path)
@@ -2670,7 +2771,7 @@ fn scan_files(
     let kotlin_dir_index: HashMap<PathBuf, Vec<PathBuf>> = if has_kotlin_cross_file {
         let mut index: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
         for (path, lang) in &files {
-            if matches!(lang, Language::Kotlin) && !is_noise_path(path) {
+            if matches!(lang, Language::Kotlin) && !is_noise_path(path, scan_root) {
                 if let Some(dir) = path.parent() {
                     let canonical = prepared_files
                         .get(path)
@@ -2691,7 +2792,7 @@ fn scan_files(
         .par_iter()
         .map(|(path, language)| {
             // Skip files in test/vendor/fixture directories
-            if is_noise_path(path) {
+            if is_noise_path(path, scan_root) {
                 return FileScanOutcome::skipped(ScanSkipReason::Noise);
             }
             let _budget = super::budget::FileBudgetGuard::start(file_budget);
@@ -3030,6 +3131,14 @@ fn scan_files(
 
             let mut file_findings = Vec::new();
 
+            // Java flow checks read constants of other files through the index.
+            let _java_index_guard = match (&java_index, language) {
+                (Some(index), Language::Java) => Some(
+                    crate::rules::java_flow::install_project_index(index.clone()),
+                ),
+                _ => None,
+            };
+
             // Dispatch every built-in taint engine through one table
             // (`TAINT_DISPATCH`) rather than a per-language block. For each
             // engine, collect the enabled rule ids whose `spec.engine`
@@ -3083,6 +3192,13 @@ fn scan_files(
             .then(a.line.cmp(&b.line))
             .then(a.column.cmp(&b.column))
     });
+    let mut warnings = warnings.into_inner().unwrap_or_default();
+    if supported_file_count > 0 && stats.noise_files == supported_file_count {
+        warnings.push(format!(
+            "warning: all {supported_file_count} supported file(s) under {} were skipped as noise paths (vendor, build, dist, spec, generated, test fixtures, .min files); nothing was scanned",
+            scan_root.display()
+        ));
+    }
     (
         ScanResult {
             findings: results,
@@ -3090,7 +3206,7 @@ fn scan_files(
             stats,
             duration: start.elapsed(),
         },
-        warnings.into_inner().unwrap_or_default(),
+        warnings,
     )
 }
 
@@ -3109,6 +3225,12 @@ fn treats_tree_errors_as_parse_failures(language: Language, _path: &Path) -> boo
             | Language::HAProxyConf
             | Language::Dockerfile
             | Language::Manifest
+            // tree-sitter-groovy can still report ERROR nodes for rarer
+            // constructs (0.6 did for `println "x".trim()`). Rules still work on
+            // the partial tree, so skipping the whole file would lose findings.
+            | Language::Groovy
+            | Language::Freemarker
+            | Language::Jsp
             // Regex-mode rules match raw text and never use the syntax tree;
             // don't gate them behind tree-sitter parse success.
             | Language::Regex
@@ -3436,6 +3558,154 @@ mod tests {
             .unwrap_or_else(|_| panic!("high-threshold scan panicked"));
     }
 
+    /// Writes `rel` (with parent dirs) under `base` and returns the full path.
+    fn write_fixture(base: &Path, rel: &str) -> PathBuf {
+        let path = base.join(rel);
+        std::fs::create_dir_all(path.parent().expect("fixture parent")).expect("mkdir");
+        std::fs::write(&path, "const value = 1;\n").expect("write fixture");
+        path
+    }
+
+    fn scan_counts(root: &str) -> (usize, usize, Vec<String>) {
+        let (result, notices) =
+            scan_directory_with_notices(root, &RuleRegistry::empty(), 1_048_576, None);
+        (
+            result.stats.files_scanned,
+            result.stats.noise_files,
+            notices,
+        )
+    }
+
+    #[test]
+    fn hidden_source_dirs_are_scanned_and_metadata_dirs_are_counted() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        write_fixture(root, ".github/scripts/bot.js");
+        write_fixture(root, "src/app.js");
+        write_fixture(root, ".git/hooks/pre-commit.js");
+        write_fixture(root, ".idea/x.js");
+        write_fixture(root, ".cache/y.js");
+        let (result, _) = scan_directory_with_notices(
+            root.to_str().expect("utf8"),
+            &RuleRegistry::empty(),
+            1_048_576,
+            None,
+        );
+        assert_eq!(result.stats.files_scanned, 2);
+        assert_eq!(result.stats.skipped_hidden_dirs, 3);
+        let summary = result.stats.skipped_summary().expect("summary");
+        assert!(
+            summary.contains("3 hidden metadata/cache dirs not scanned"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn hidden_scan_root_is_not_pruned() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join(".git");
+        write_fixture(&root, "a.js");
+        let (scanned, _, _) = scan_counts(root.to_str().expect("utf8"));
+        assert_eq!(scanned, 1);
+    }
+
+    #[test]
+    fn noise_named_ancestors_of_the_scan_root_are_scanned() {
+        for ancestor in [
+            "build",
+            ".cache",
+            "spec",
+            "dist",
+            "gen",
+            "vendor",
+            "generated",
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let root = tmp.path().join(ancestor).join("app");
+            write_fixture(&root, "src/index.js");
+            let (scanned, noise, notices) = scan_counts(root.to_str().expect("utf8"));
+            assert_eq!((scanned, noise), (1, 0), "ancestor {ancestor}");
+            assert!(notices.is_empty(), "ancestor {ancestor}: {notices:?}");
+        }
+    }
+
+    #[test]
+    fn nested_noise_directories_inside_the_root_are_still_skipped() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("build").join("app");
+        write_fixture(&root, "src/index.js");
+        write_fixture(&root, "build/out.js");
+        write_fixture(&root, "vendor/lib/x.js");
+        write_fixture(&root, "src/spec/a.js");
+        write_fixture(&root, "src/app.min.js");
+        let (scanned, noise, notices) = scan_counts(root.to_str().expect("utf8"));
+        assert_eq!((scanned, noise), (1, 4));
+        assert!(notices.is_empty(), "{notices:?}");
+    }
+
+    #[test]
+    fn relative_and_absolute_roots_give_the_same_result() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join(".cache").join("app");
+        write_fixture(&root, "src/index.js");
+        write_fixture(&root, "dist/bundle.js");
+        let absolute = scan_counts(root.to_str().expect("utf8"));
+        assert_eq!((absolute.0, absolute.1), (1, 1));
+
+        // Relative root, expressed against the current directory without
+        // changing it (tests run in parallel).
+        let cwd = std::env::current_dir().expect("cwd");
+        let mut relative = PathBuf::new();
+        for _ in cwd.components().skip(1) {
+            relative.push("..");
+        }
+        relative.push(root.strip_prefix("/").expect("absolute temp dir"));
+        let relative = scan_counts(relative.to_str().expect("utf8"));
+        assert_eq!((relative.0, relative.1), (absolute.0, absolute.1));
+    }
+
+    #[test]
+    fn single_file_target_under_noise_named_ancestor_is_scanned() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = write_fixture(&tmp.path().join("build").join("app"), "index.js");
+        let (scanned, noise, notices) = scan_counts(file.to_str().expect("utf8"));
+        assert_eq!((scanned, noise), (1, 0));
+        assert!(notices.is_empty(), "{notices:?}");
+    }
+
+    #[test]
+    fn explicit_paths_ignore_ancestors_of_the_root() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("build").join("app");
+        let kept = write_fixture(&root, "src/index.js");
+        let skipped = write_fixture(&root, "vendor/x.js");
+        let (result, _) = scan_paths_with_root_with_notices(
+            &root,
+            &[kept, skipped],
+            &RuleRegistry::empty(),
+            1_048_576,
+            None,
+        );
+        assert_eq!(
+            (result.stats.files_scanned, result.stats.noise_files),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn notice_is_printed_when_every_supported_file_is_noise() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("app");
+        write_fixture(&root, "vendor/a.js");
+        write_fixture(&root, "dist/b.js");
+        let (scanned, noise, notices) = scan_counts(root.to_str().expect("utf8"));
+        assert_eq!((scanned, noise), (0, 2));
+        assert!(
+            notices.iter().any(|n| n.contains("skipped as noise paths")),
+            "{notices:?}"
+        );
+    }
+
     #[test]
     fn scan_stats_track_ignored_and_unsupported_files() {
         let repo = tempfile::tempdir().expect("failed to create temp dir");
@@ -3515,6 +3785,28 @@ mod tests {
     }
 
     #[test]
+    fn groovy_file_with_println_string_method_is_still_scanned() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("build.gradle");
+        std::fs::write(
+            &file,
+            "println \"str\".toUpperCase()\ndef password = \"hunter2hunter2\"\n",
+        )
+        .expect("write");
+        let registry = RuleRegistry::new();
+        let result = scan_directory(file.to_str().expect("utf8"), &registry, 1_048_576, None);
+        assert_eq!(result.stats.files_scanned, 1);
+        assert!(
+            result
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "groovy/no-hardcoded-secret"),
+            "{:?}",
+            result.findings
+        );
+    }
+
+    #[test]
     fn haskell_extension_detection() {
         assert_eq!(
             detect_language(Path::new("Main.hs")),
@@ -3543,6 +3835,7 @@ mod tests {
                 1_048_576,
                 ScanStats::default(),
                 budget,
+                false,
             )
         };
 
@@ -3604,5 +3897,15 @@ mod tests {
             notices.iter().any(|notice| notice.contains("parse error")),
             "expected parse warning, got {notices:?}"
         );
+    }
+
+    #[test]
+    fn is_minified_does_not_skip_normal_file_with_long_first_line() {
+        let banner = format!("// {}\n", "a".repeat(1200));
+        let body = "const x = 1;\n".repeat(100);
+        let src = format!("{banner}{body}");
+        assert!(src.len() >= 2000);
+        assert!(!is_minified(&src));
+        assert!(is_minified(&"a".repeat(2500)));
     }
 }

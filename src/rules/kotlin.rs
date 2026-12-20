@@ -400,8 +400,9 @@ impl_rule! {
         walk_tree(tree.root_node(), source, &mut |node, src| {
             if node.kind() == "call_expression" {
                 if let Some(name) = call_method_name(node, src) {
-                    // readObject() calls
-                    if name == "readObject" {
+                    // readObject() / readUnshared() calls: both read an object
+                    // graph from the stream with the same class-resolution gadgets.
+                    if matches!(name, "readObject" | "readUnshared") {
                         if let Some(receiver) = call_receiver_text(node, src) {
                             if receiver.contains("ObjectInputStream")
                                 || receiver.contains("XMLDecoder")
@@ -411,7 +412,7 @@ impl_rule! {
                                     _self.id(),
                                     _self.severity(),
                                     _self.cwe(),
-                                    "readObject() on untrusted data can lead to remote code execution — use allowlist-based deserialization",
+                                    "readObject()/readUnshared() on untrusted data can lead to remote code execution — use allowlist-based deserialization",
                                     node,
                                     src,
                                 ));
@@ -1304,6 +1305,34 @@ fun deserialize(stream: InputStream) {
 "#;
         let findings = check_rule(&NoUnsafeDeserialization, src);
         assert!(!findings.is_empty(), "should detect readObject");
+    }
+
+    #[test]
+    fn unsafe_deserialization_read_unshared() {
+        let src = r#"
+fun deserialize(stream: InputStream) {
+    val ois = ObjectInputStream(stream)
+    val obj = ois.readUnshared()
+    ObjectInputStream(stream).readUnshared()
+}
+"#;
+        let findings = check_rule(&NoUnsafeDeserialization, src);
+        assert_eq!(
+            findings.len(),
+            2,
+            "readUnshared is the same sink as readObject"
+        );
+    }
+
+    #[test]
+    fn read_unshared_on_an_unrelated_receiver_is_clean() {
+        let src = r#"
+fun parse(reader: MyProtocolReader) {
+    reader.readUnshared()
+}
+"#;
+        let findings = check_rule(&NoUnsafeDeserialization, src);
+        assert!(findings.is_empty(), "no ObjectInputStream receiver");
     }
 
     #[test]
