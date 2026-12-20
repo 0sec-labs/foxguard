@@ -80,7 +80,7 @@ tree-sitter-dart = "0.3"
 tree-sitter-clojure-orchard = "0.2.5"
 tree-sitter-sfapex = "3.0.0"
 tree-sitter-haskell = "0.24.1"
-dekobon-tree-sitter-groovy = "0.8.0"
+dekobon-tree-sitter-groovy = "0.9.0"
 # Optional deps for the GitHub App webhook receiver (gated behind the
 # `github-app` feature). Off by default so the core scanner build stays
 # lean. See src/github_app/README.md and issue #246.
