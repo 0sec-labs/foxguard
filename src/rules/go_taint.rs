@@ -604,14 +604,6 @@ impl<'a> TaintLanguageAdapter<CrossFileInfo<'a>> for GoTaintAdapter {
         }
     }
 
-    fn expression_taint(
-        expr: Node<'_>,
-        ctx: &GoCtx<'_>,
-        state: &TaintState,
-    ) -> Option<(String, usize)> {
-        expression_taint(expr, ctx, state)
-    }
-
     fn seed_params(func_node: Node<'_>, ctx: &GoCtx<'_>, state: &mut TaintState) {
         if let Some(params) = func_node.child_by_field_name("parameters") {
             seed_param_sources(params, ctx.source, ctx.spec, ctx.label_policy, state);
@@ -1756,6 +1748,8 @@ fn match_source(
             | NodeMatcher::TypedName { .. }
             // Java-only typed-assignment sink; no-op in source position here.
             | NodeMatcher::TypedAssignTarget { .. }
+            | NodeMatcher::TypedReceiverCall { .. }
+            | NodeMatcher::TypedConstructorSink { .. }
             // PHP-only loose-equality comparison sink; no-op in the Go engine.
             | NodeMatcher::LooseEquality { .. }
             // PHP-only tainted class-name / subscript-key sinks; no-op in the

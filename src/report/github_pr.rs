@@ -120,28 +120,6 @@ pub fn relative_path(file: &str, scan_root: Option<&Path>) -> String {
     trimmed.strip_prefix('/').unwrap_or(trimmed).to_string()
 }
 
-pub fn review_comments_for_findings(
-    findings: &[Finding],
-    pr_files: &HashSet<String>,
-    scan_root: Option<&Path>,
-) -> Vec<serde_json::Value> {
-    findings
-        .iter()
-        .filter_map(|f| {
-            let path = relative_path(&f.file, scan_root);
-            if !pr_files.contains(&path) {
-                return None;
-            }
-            Some(serde_json::json!({
-                "path": path,
-                "line": f.line,
-                "side": "RIGHT",
-                "body": format_comment_body(f),
-            }))
-        })
-        .collect()
-}
-
 pub fn review_comments_for_commentable_lines(
     findings: &[Finding],
     commentable_lines: &HashMap<String, HashSet<usize>>,

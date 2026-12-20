@@ -1,0 +1,7 @@
+{
+  "benchmark": "OWASP Benchmark Java v1.2beta, all 2,740 cases, scored by scripts/owasp-guard.mjs",
+  "recordedAt": "foxguard 0.14.3 after the java/taint-xss helper-encoder fix (issue 817); the same numbers as commit 2a2ef2a29",
+  "fpCeiling": 278,
+  "tpFloor": 1319,
+  "rule": "Lower the ceiling or raise the floor when a change improves them. Raise the ceiling or lower the floor only in the commit that justifies it, and say why in the message."
+}

@@ -9,7 +9,7 @@ use crate::config::{
     FoxguardConfig,
 };
 use crate::deps::{scan_dependency_vulnerabilities, DependencyScanOptions};
-use crate::diff::run_diff_with_coccinelle_warnings;
+use crate::diff::{run_diff_with_coccinelle_warnings, DiffScope};
 use crate::engine::{
     coccinelle, codeql, scan_directory_with_notices, scan_paths_with_root_with_notices, ScanResult,
     ScanStats,
@@ -25,7 +25,7 @@ use crate::secrets::{
     scan_directory_with_config_and_notices, scan_paths_with_config_and_notices, SecretScanConfig,
 };
 use crate::Finding;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub struct ScanExecution {
@@ -158,16 +158,6 @@ fn scan_targets_pr_policy_root(scan_path: &Path, config_path: Option<&str>) -> b
     };
 
     crate::path_identity::resolve_path_for_boundary(scan_path) == project_root
-}
-
-pub fn scan_findings(scan: &ScanArgs) -> Result<ScanResult, String> {
-    let execution = execute_scan(scan)?;
-    Ok(ScanResult {
-        findings: execution.findings,
-        files_scanned: execution.files_scanned,
-        stats: execution.stats,
-        duration: execution.duration,
-    })
 }
 
 pub fn scan_findings_resolved(scan: ScanArgs) -> Result<ScanResult, String> {
@@ -463,6 +453,8 @@ fn execute_scan_resolved(
     let override_warnings =
         apply_severity_overrides(&mut findings, config.as_ref(), &known_rule_ids);
     notices.extend(override_warnings);
+    crate::config::apply_test_code_policy(&mut findings, config.as_ref(), Path::new(&scan.path));
+    dedupe_same_rule_and_line(&mut findings);
 
     if let Some(min_conf) = scan.min_confidence {
         findings.retain(|f| f.confidence >= min_conf);
@@ -660,12 +652,20 @@ pub fn execute_diff(args: &DiffArgs) -> Result<DiffExecution, String> {
     } else {
         registry.apply_rule_filter_with_known(&[], &[], &external_rule_ids)
     };
+    let diff_scope = if args.staged {
+        DiffScope::Staged
+    } else if let Some(source) = args.changed_files_from.as_deref() {
+        DiffScope::List(read_changed_files_source(source)?)
+    } else {
+        DiffScope::Default
+    };
     let ((mut scan_result, mut diff_result), mut notices) = run_diff_with_coccinelle_warnings(
         &args.path,
         &args.target,
         &registry,
         &coccinelle_rules,
         args.max_file_size,
+        &diff_scope,
     )?;
     notices.append(&mut coccinelle_notices);
     append_scan_stats_notice(&mut notices, &scan_result.stats);
@@ -717,6 +717,12 @@ pub fn execute_diff(args: &DiffArgs) -> Result<DiffExecution, String> {
         &known_rule_ids,
     );
     notices.extend(override_warnings);
+    crate::config::apply_test_code_policy(
+        &mut diff_result.new_findings,
+        config.as_ref(),
+        Path::new(&args.path),
+    );
+    dedupe_same_rule_and_line(&mut diff_result.new_findings);
 
     if let Some(min_conf) = min_confidence {
         diff_result
@@ -764,6 +770,21 @@ pub fn execute_diff(args: &DiffArgs) -> Result<DiffExecution, String> {
     })
 }
 
+/// Read a changed-files list from a file, or from stdin when `source` is `-`.
+fn read_changed_files_source(source: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    if source == "-" {
+        let mut buf = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut buf)
+            .map_err(|error| format!("failed to read changed-files list from stdin: {error}"))?;
+        Ok(buf)
+    } else {
+        std::fs::read(source)
+            .map_err(|error| format!("failed to read changed-files list '{source}': {error}"))
+    }
+}
+
 fn resolve_codeql_diff_databases(
     args: &DiffArgs,
     config: Option<&FoxguardConfig>,
@@ -801,12 +822,16 @@ fn codeql_diff_database_pair(
 
 fn append_scan_stats_notice(notices: &mut Vec<String>, stats: &ScanStats) {
     if let Some(summary) = stats.skipped_summary() {
-        notices.push(format!(
-            "Skipped {} file{}: {}.",
-            stats.files_skipped,
-            if stats.files_skipped == 1 { "" } else { "s" },
-            summary
-        ));
+        notices.push(if stats.files_skipped == 0 {
+            format!("Skipped: {summary}.")
+        } else {
+            format!(
+                "Skipped {} file{}: {}.",
+                stats.files_skipped,
+                if stats.files_skipped == 1 { "" } else { "s" },
+                summary
+            )
+        });
     }
 }
 
@@ -914,6 +939,8 @@ fn tui_diff_args(args: &TuiArgs, target: &str) -> DiffArgs {
         codeql_base_db: None,
         codeql_head_db: None,
         no_builtins: args.no_builtins,
+        staged: false,
+        changed_files_from: None,
         output: None,
         github_pr: None,
         pr_security_policy: PrSecurityPolicyArgs::default(),
@@ -1040,6 +1067,30 @@ fn validate_rules_path(rules: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+/// Keep one finding per rule, file and line: two sinks of one rule on the same
+/// line (or two paths into one sink) are one thing to fix, and report
+/// consumers that key on rule and line otherwise show duplicates. The first
+/// finding in report order wins, except that a higher severity replaces it.
+fn dedupe_same_rule_and_line(findings: &mut Vec<Finding>) {
+    let mut index: HashMap<(String, String, usize), usize> = HashMap::new();
+    let mut kept: Vec<Finding> = Vec::with_capacity(findings.len());
+    for finding in findings.drain(..) {
+        let key = (finding.rule_id.clone(), finding.file.clone(), finding.line);
+        match index.get(&key) {
+            Some(&i) => {
+                if finding.severity > kept[i].severity {
+                    kept[i] = finding;
+                }
+            }
+            None => {
+                index.insert(key, kept.len());
+                kept.push(finding);
+            }
+        }
+    }
+    *findings = kept;
+}
+
 /// Returns `true` if the rule ID belongs to the PQ audit rule set.
 fn is_pq_rule_id(id: &str) -> bool {
     id.contains("pq-vulnerable")
@@ -1070,6 +1121,35 @@ mod tests {
     use super::*;
     use crate::cli::Cli;
     use clap::Parser;
+
+    #[test]
+    fn dedupe_keeps_one_finding_per_rule_file_and_line() {
+        let mk = |rule: &str, line: usize, column: usize, severity: crate::Severity| {
+            let mut f: Finding = serde_json::from_value(serde_json::json!({
+                "rule_id": rule, "severity": "low", "cwe": null, "description": "d",
+                "file": "a.java", "line": line, "column": column, "end_line": line,
+                "end_column": column + 1, "snippet": "x"
+            }))
+            .expect("finding");
+            f.severity = severity;
+            f
+        };
+        let mut findings = vec![
+            mk("java/a", 3, 9, crate::Severity::High),
+            mk("java/a", 3, 28, crate::Severity::Critical),
+            mk("java/b", 3, 9, crate::Severity::High),
+            mk("java/a", 4, 9, crate::Severity::High),
+        ];
+        dedupe_same_rule_and_line(&mut findings);
+        let kept: Vec<(&str, usize, usize)> = findings
+            .iter()
+            .map(|f| (f.rule_id.as_str(), f.line, f.column))
+            .collect();
+        assert_eq!(
+            kept,
+            vec![("java/a", 3, 28), ("java/b", 3, 9), ("java/a", 4, 9)]
+        );
+    }
 
     #[test]
     fn tui_keeps_baselined_findings_reviewable_while_cli_suppresses_them() {
@@ -1273,6 +1353,8 @@ mod tests {
             codeql_base_db: None,
             codeql_head_db: None,
             no_builtins: false,
+            staged: false,
+            changed_files_from: None,
             output: None,
             github_pr: None,
             pr_security_policy: PrSecurityPolicyArgs {

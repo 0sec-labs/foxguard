@@ -1166,14 +1166,6 @@ impl<'a> TaintLanguageAdapter<CrossFileInfo<'a>> for JsTaintAdapter {
         }
     }
 
-    fn expression_taint(
-        expr: Node<'_>,
-        ctx: &JsCtx<'_>,
-        state: &TaintState,
-    ) -> Option<(String, usize)> {
-        expression_taint(expr, ctx, state)
-    }
-
     fn seed_params(func_node: Node<'_>, ctx: &JsCtx<'_>, state: &mut TaintState) {
         if let Some(params) = func_node.child_by_field_name("parameters") {
             seed_param_sources(params, ctx.source, ctx.spec, state);
@@ -2086,6 +2078,8 @@ fn match_source(
             | NodeMatcher::TypedName { .. }
             // Java-only typed-assignment sink; no-op in source position here.
             | NodeMatcher::TypedAssignTarget { .. }
+            | NodeMatcher::TypedReceiverCall { .. }
+            | NodeMatcher::TypedConstructorSink { .. }
             // PHP-only loose-equality comparison sink; a sink-only matcher the
             // JS engine does not match (no-op).
             | NodeMatcher::LooseEquality { .. }

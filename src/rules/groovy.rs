@@ -272,11 +272,10 @@ impl_rule! {
                         }
                         // Runtime.getRuntime().exec(cmd)
                         ("exec", Some(r))
-                            if text(r, src).contains("Runtime") =>
+                            if text(r, src).contains("Runtime")
+                                && args.first().is_some_and(|a| is_dynamic(*a)) =>
                         {
-                            if args.first().is_some_and(|a| is_dynamic(*a)) {
-                                report("Runtime.exec() called with dynamic argument — risk of command injection");
-                            }
+                            report("Runtime.exec() called with dynamic argument — risk of command injection");
                         }
                         _ => {}
                     }
@@ -427,7 +426,7 @@ impl_rule! {
         let mut findings: Vec<Finding> = Vec::new();
         walk_tree(tree.root_node(), source, &mut |node, src| {
             let script: Option<Node> = match node.kind() {
-                // sh "echo ${params.X}"
+                // sh "echo ${params.X}" / sh script: "echo ${params.X}"
                 "command_chain" => {
                     let step = node.child_by_field_name("receiver");
                     let arg = node.child_by_field_name("argument");
@@ -435,7 +434,7 @@ impl_rule! {
                         (Some(s), Some(a))
                             if s.kind() == "identifier" && SHELL_STEPS.contains(&text(s, src)) =>
                         {
-                            Some(a)
+                            script_arg(&[a], src)
                         }
                         _ => None,
                     }
@@ -450,23 +449,6 @@ impl_rule! {
                             script_arg(&invocation_args(node), src)
                         }
                         _ => None,
-                    }
-                }
-                // sh script: "..." (the grammar splits this into `sh` + label)
-                "labeled_statement" => {
-                    let is_script_label = node
-                        .child_by_field_name("label")
-                        .is_some_and(|l| text(l, src) == "script");
-                    let prev = node.prev_named_sibling();
-                    let is_step = prev.is_some_and(|p| {
-                        p.kind() == "expression_statement"
-                            && SHELL_STEPS.contains(&text(p, src).trim())
-                    });
-                    if is_script_label && is_step {
-                        node.child_by_field_name("statement")
-                            .and_then(|s| if s.kind() == "expression_statement" { s.named_child(0) } else { Some(s) })
-                    } else {
-                        None
                     }
                 }
                 _ => None,
@@ -637,5 +619,19 @@ pipeline {
 "#;
         let findings = check_rule(&JenkinsShInterpolation, src);
         assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    /// `println "x".trim()` (a command call whose argument is a string with a
+    /// method call) used to produce an ERROR node in dekobon-tree-sitter-groovy
+    /// 0.6; 0.7 parses it cleanly. The rules must keep running after such a line.
+    /// The scanner still tolerates Groovy tree errors (see
+    /// `treats_tree_errors_as_parse_failures`) for other grammar gaps.
+    #[test]
+    fn println_string_method_parses_and_rules_still_run() {
+        let src = "println \"str\".toUpperCase()\ndef password = \"hunter2hunter2\"\n";
+        let tree = parse_file(src, Language::Groovy).expect("parse failed");
+        assert!(!tree.root_node().has_error(), "grammar regressed");
+        let findings = NoHardcodedSecret.check(src, &tree);
+        assert_eq!(findings.len(), 1, "{findings:?}");
     }
 }

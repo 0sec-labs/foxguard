@@ -8,6 +8,7 @@ use crate::rules::common::{
     get_source_line, hardcoded_secret_re, is_high_signal_secret_name, is_secret_value_long_enough,
     looks_like_secret_value, make_finding, walk_tree,
 };
+use crate::rules::javascript_precision::{eval_arg_is_generated_math, path_arg_is_guarded};
 use crate::rules::FileContext;
 use crate::{Finding, Language, Severity};
 
@@ -632,7 +633,7 @@ impl_rule! {
             if node.kind() == "call_expression" {
                 if let Some(func) = node.child_by_field_name("function") {
                     let func_text = &src[func.byte_range()];
-                    if func_text == "eval" {
+                    if func_text == "eval" && !eval_arg_is_generated_math(node, src) {
                         findings.push(make_finding(
                             _self.id(),
                             _self.severity(),
@@ -1171,7 +1172,7 @@ pub struct PqVulnerableCrypto;
 impl_rule! {
     PqVulnerableCrypto,
     id = "js/pq-vulnerable-crypto",
-    severity = Severity::High,
+    severity = Severity::Low,
     cwe = Some("CWE-327"),
     description = "Use of quantum-vulnerable cryptographic algorithm (RSA/ECDSA/ECDH/DH/Ed25519)",
     language = Language::JavaScript,
@@ -1367,7 +1368,9 @@ impl_rule! {
                             if let Some(first_arg) = args.named_child(0) {
                                 // Flag if path argument uses concatenation or template
                                 let kind = first_arg.kind();
-                                if kind == "binary_expression" || kind == "template_string" {
+                                if (kind == "binary_expression" || kind == "template_string")
+                                    && !path_arg_is_guarded(node, first_arg, src)
+                                {
                                     findings.push(make_finding(
                                         _self.id(),
                                         _self.severity(),
@@ -1384,7 +1387,11 @@ impl_rule! {
                         }
                     }
 
-                    if func_name == "sendFile" || func_name == "download" {
+                    // Express/Koa/Fastify response methods are member calls (e.g. res.sendFile, res.download),
+                    // not bare HTTP helper functions like download(url).
+                    if func.kind() == "member_expression"
+                        && (func_name == "sendFile" || func_name == "download")
+                    {
                         if let Some(args) = node.child_by_field_name("arguments") {
                             if let Some(first_arg) = args.named_child(0) {
                                 let is_dynamic = match first_arg.kind() {
@@ -1419,7 +1426,7 @@ impl_rule! {
                                     | "subscript_expression" => true,
                                     _ => false,
                                 };
-                                if is_dynamic {
+                                if is_dynamic && !path_arg_is_guarded(node, first_arg, src) {
                                     findings.push(make_finding(
                                         _self.id(),
                                         _self.severity(),
@@ -1445,6 +1452,29 @@ impl_rule! {
 
 // ─── Rule 10: no-prototype-pollution ────────────────────────────────────────
 
+/// True for script the application serves to browsers rather than runs on a
+/// server: JVM web resources (`src/main/resources/`, `src/main/webapp/`) and
+/// `static/`, `public/` or `wwwroot/` asset directories. A `fetch(url)` there
+/// is sent by the visitor's browser with the visitor's network position, so
+/// it is not server-side request forgery. The scanner passes paths relative
+/// to the scan root, so a checkout that happens to live under `public/` is
+/// not affected.
+pub(crate) fn is_browser_asset_path(path: &std::path::Path) -> bool {
+    let normalized = format!("/{}", path.to_string_lossy().replace('\\', "/"));
+    if normalized.contains("/src/main/resources/") || normalized.contains("/src/main/webapp/") {
+        return true;
+    }
+    path.parent().is_some_and(|dir| {
+        dir.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(name)
+                    if matches!(name.to_str(), Some("static" | "public" | "wwwroot"))
+            )
+        })
+    })
+}
+
 pub struct NoSsrf;
 
 impl_rule! {
@@ -1454,6 +1484,7 @@ impl_rule! {
     cwe = Some("CWE-918"),
     description = "Potential SSRF via dynamic outbound request URL",
     language = Language::JavaScript,
+    applies_to_path = |path: &std::path::Path| !is_browser_asset_path(path),
     fn check(_self, source, tree) {
 
         let mut findings = Vec::new();

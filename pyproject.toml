@@ -8,8 +8,8 @@ dynamic = ["version"]
 description = "A security scanner as fast as a linter, written in Rust."
 readme = "README.md"
 requires-python = ">=3.9"
-license = "MIT OR Apache-2.0"
-license-files = ["LICENSE", "LICENSE-APACHE"]
+license = "Apache-2.0"
+license-files = ["LICENSE", "THIRD-PARTY-LICENSES.md"]
 
 [project.urls]
 Homepage = "https://foxguard.dev"

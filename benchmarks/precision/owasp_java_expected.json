@@ -1,76 +1,76 @@
 {
   "aggregate": {
-    "benchmark_score": 0.1812,
-    "fn": 1103,
-    "fp": 52,
-    "fpr": 0.0392,
-    "precision": 0.8571,
-    "tn": 1273,
-    "total_findings": 1447,
-    "tp": 312,
-    "tpr": 0.2205
+    "benchmark_score": 0.8106,
+    "fn": 96,
+    "fp": 161,
+    "fpr": 0.1215,
+    "precision": 0.8912,
+    "tn": 1164,
+    "total_findings": 2443,
+    "tp": 1319,
+    "tpr": 0.9322
   },
   "benchmark_ref": "10dfcc54ad02dcfcb358b0ba4a0fef8c919a6d17",
   "categories": {
     "cmdi": {
-      "fn": 106,
-      "fp": 6,
-      "tn": 119,
-      "tp": 20
+      "fn": 9,
+      "fp": 76,
+      "tn": 49,
+      "tp": 117
     },
     "crypto": {
-      "fn": 130,
+      "fn": 0,
       "fp": 0,
       "tn": 116,
-      "tp": 0
+      "tp": 130
     },
     "hash": {
-      "fn": 129,
+      "fn": 40,
       "fp": 0,
       "tn": 107,
-      "tp": 0
+      "tp": 89
     },
     "ldapi": {
-      "fn": 27,
-      "fp": 0,
-      "tn": 32,
-      "tp": 0
+      "fn": 3,
+      "fp": 1,
+      "tn": 31,
+      "tp": 24
     },
     "pathtraver": {
-      "fn": 133,
-      "fp": 0,
-      "tn": 135,
-      "tp": 0
+      "fn": 15,
+      "fp": 24,
+      "tn": 111,
+      "tp": 118
     },
     "securecookie": {
-      "fn": 36,
+      "fn": 0,
       "fp": 0,
       "tn": 31,
-      "tp": 0
+      "tp": 36
     },
     "sqli": {
-      "fn": 226,
-      "fp": 5,
-      "tn": 227,
-      "tp": 46
+      "fn": 17,
+      "fp": 18,
+      "tn": 214,
+      "tp": 255
     },
     "trustbound": {
-      "fn": 83,
+      "fn": 11,
       "fp": 0,
       "tn": 43,
-      "tp": 0
+      "tp": 72
     },
     "weakrand": {
-      "fn": 218,
+      "fn": 0,
       "fp": 0,
       "tn": 275,
-      "tp": 0
+      "tp": 218
     },
     "xpathi": {
-      "fn": 15,
-      "fp": 0,
-      "tn": 20,
-      "tp": 0
+      "fn": 1,
+      "fp": 1,
+      "tn": 19,
+      "tp": 14
     },
     "xss": {
       "fn": 0,
@@ -80,13 +80,23 @@
     }
   },
   "findings_by_rule": {
+    "hygiene/java-weak-random": 218,
+    "java/cookie-missing-secure": 36,
     "java/no-command-injection": 26,
     "java/no-hardcoded-secret": 1,
-    "java/no-path-traversal": 13,
+    "java/no-path-traversal": 7,
     "java/no-ssrf": 1,
-    "java/no-xss": 1348,
-    "java/no-xxe": 1,
-    "java/taint-command-injection": 6,
-    "java/taint-sql-injection": 51
+    "java/no-weak-crypto": 227,
+    "java/no-xss": 416,
+    "java/no-xxe": 2,
+    "java/taint-command-injection": 186,
+    "java/taint-ldap-injection": 25,
+    "java/taint-path-traversal": 146,
+    "java/taint-sql-injection": 273,
+    "java/taint-ssrf": 328,
+    "java/taint-trust-boundary": 72,
+    "java/taint-xpath-injection": 15,
+    "java/taint-xss": 351,
+    "java/weak-hash": 113
   }
 }

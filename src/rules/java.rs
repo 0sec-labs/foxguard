@@ -7,7 +7,12 @@ use crate::rules::common::{
     confidence_for_hops, get_source_line, hardcoded_secret_re, is_secret_value_long_enough,
     looks_like_secret_value, make_finding, make_finding_from_offsets, walk_tree,
 };
+use crate::rules::java_deser;
 use crate::rules::java_flow;
+use crate::rules::java_pathguard;
+use crate::rules::java_scope;
+use crate::rules::java_sink_args::{file_path_arg, url_target_arg, writer_reaches_response};
+use crate::rules::java_sql_text;
 use crate::rules::java_taint;
 use crate::{Finding, Language, Severity};
 
@@ -16,32 +21,10 @@ use crate::{Finding, Language, Severity};
 fn java_sql_methods_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^(executeQuery|execute|createQuery|createNativeQuery)$")
+        Regex::new(
+            r"^(executeQuery|execute|executeUpdate|executeLargeUpdate|addBatch|prepareStatement|prepareCall|createQuery|createNativeQuery)$",
+        )
             .expect("static Java SQL method regex should compile")
-    })
-}
-
-fn java_weak_algo_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"(?i)"(DES|DESede|RC2|RC4|Blowfish|MD5|SHA-?1|.*ECB.*)"#)
-            .expect("static Java weak crypto regex should compile")
-    })
-}
-
-fn java_xxe_factory_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(DocumentBuilderFactory|SAXParserFactory|XMLInputFactory)\.newInstance\(\)")
-            .expect("static Java XXE factory regex should compile")
-    })
-}
-
-fn java_xxe_secure_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"setFeature\s*\(|setProperty\s*\(|setAttribute\s*\(")
-            .expect("static Java XXE hardening regex should compile")
     })
 }
 
@@ -53,110 +36,10 @@ fn java_cors_wildcard_re() -> &'static Regex {
     })
 }
 
-/// True when `node` is a compile-time constant: a literal, or a `+`
-/// concatenation / parenthesised expression made only of constants.
-fn is_constant_expression(node: tree_sitter::Node, src: &str) -> bool {
-    match node.kind() {
-        "parenthesized_expression" => node
-            .named_child(0)
-            .is_some_and(|inner| is_constant_expression(inner, src)),
-        "binary_expression" => {
-            node.child_by_field_name("operator")
-                .is_some_and(|op| &src[op.byte_range()] == "+")
-                && node
-                    .child_by_field_name("left")
-                    .is_some_and(|n| is_constant_expression(n, src))
-                && node
-                    .child_by_field_name("right")
-                    .is_some_and(|n| is_constant_expression(n, src))
-        }
-        _ => is_literal(node),
-    }
-}
-
-/// Check whether any descendant of `node` is a `binary_expression` with a `+`
-/// operator that involves a `string_literal` and at least one non-constant
-/// operand. Pure literal concatenation (`"SELECT " + "1"`) cannot carry
-/// attacker input and is not reported.
-fn has_string_concat(node: tree_sitter::Node, src: &str) -> bool {
-    if node.kind() == "binary_expression" && is_constant_expression(node, src) {
-        return false;
-    }
-    if node.kind() == "binary_expression" {
-        if let Some(op) = node.child_by_field_name("operator") {
-            if &src[op.byte_range()] == "+" {
-                // Check if either side is or contains a string_literal
-                let left_has_str = node
-                    .child_by_field_name("left")
-                    .is_some_and(|n| contains_kind(n, "string_literal"));
-                let right_has_str = node
-                    .child_by_field_name("right")
-                    .is_some_and(|n| contains_kind(n, "string_literal"));
-                if left_has_str || right_has_str {
-                    return true;
-                }
-            }
-        }
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if has_string_concat(child, src) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Collect a map of local-variable / parameter / field names to their declared
-/// type text (e.g. `ois` -> `ObjectInputStream`). Used to apply type-aware
-/// checks to bare identifier receivers (e.g. `ois.readObject()`).
-fn collect_declared_types(
-    node: tree_sitter::Node,
-    src: &str,
-) -> std::collections::HashMap<String, String> {
-    use std::collections::HashMap;
-    let mut map: HashMap<String, String> = HashMap::new();
-    walk_tree(node, src, &mut |n, s| {
-        match n.kind() {
-            // local_variable_declaration / field_declaration both have a `type`
-            // field and one or more `variable_declarator` children with `name`.
-            "local_variable_declaration" | "field_declaration" => {
-                if let Some(type_node) = n.child_by_field_name("type") {
-                    let type_text = type_text_base(&s[type_node.byte_range()]);
-                    let mut cursor = n.walk();
-                    for child in n.children(&mut cursor) {
-                        if child.kind() == "variable_declarator" {
-                            if let Some(name_node) = child.child_by_field_name("name") {
-                                map.insert(
-                                    s[name_node.byte_range()].to_string(),
-                                    type_text.clone(),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            // formal parameters: `void m(ObjectInputStream ois)`
-            "formal_parameter" => {
-                if let (Some(type_node), Some(name_node)) =
-                    (n.child_by_field_name("type"), n.child_by_field_name("name"))
-                {
-                    map.insert(
-                        s[name_node.byte_range()].to_string(),
-                        type_text_base(&s[type_node.byte_range()]),
-                    );
-                }
-            }
-            _ => {}
-        }
-    });
-    map
-}
-
 /// Normalize a declared type to its simple base name, stripping generics and
 /// package qualifiers (e.g. `java.io.ObjectInputStream` -> `ObjectInputStream`,
 /// `List<String>` -> `List`).
-fn type_text_base(t: &str) -> String {
+pub(crate) fn type_text_base(t: &str) -> String {
     let t = t.trim();
     let base = t.split('<').next().unwrap_or(t).trim();
     base.rsplit('.').next().unwrap_or(base).trim().to_string()
@@ -219,11 +102,7 @@ fn invokes_named_method(node: tree_sitter::Node, method: &str, src: &str) -> boo
 ///   * a root identifier conventionally named `http` / `httpSecurity`,
 ///   * any receiver text mentioning `HttpSecurity` (e.g. a cast or a
 ///     fluent return like `httpSecurity.authorizeHttpRequests(...)`).
-fn chain_root_is_http_security(
-    node: tree_sitter::Node,
-    src: &str,
-    declared_types: &std::collections::HashMap<String, String>,
-) -> bool {
+fn chain_root_is_http_security(node: tree_sitter::Node, src: &str) -> bool {
     // Descend through `object` fields to the base receiver.
     let mut current = node;
     while let Some(obj) = current.child_by_field_name("object") {
@@ -235,10 +114,10 @@ fn chain_root_is_http_security(
     }
     // Bare identifier root: check declared type and conventional names.
     if current.kind() == "identifier" {
-        if let Some(ty) = declared_types.get(root_text) {
-            if ty == "HttpSecurity" {
-                return true;
-            }
+        if crate::rules::java_scope::declared_type_at(current, root_text, src)
+            .is_some_and(|ty| ty == "HttpSecurity")
+        {
+            return true;
         }
         if root_text == "http" || root_text == "httpSecurity" {
             return true;
@@ -306,21 +185,8 @@ fn value_is_single_wildcard(node: tree_sitter::Node, src: &str) -> bool {
     node.kind() == "string_literal" && src[node.byte_range()].trim() == "\"*\""
 }
 
-fn contains_kind(node: tree_sitter::Node, kind: &str) -> bool {
-    if node.kind() == kind {
-        return true;
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if contains_kind(child, kind) {
-            return true;
-        }
-    }
-    false
-}
-
 /// Check if a node is a literal (string_literal, number, null, boolean, etc.).
-fn is_literal(node: tree_sitter::Node) -> bool {
+pub(crate) fn is_literal(node: tree_sitter::Node) -> bool {
     matches!(
         node.kind(),
         "string_literal"
@@ -354,26 +220,32 @@ impl_rule! {
         let sql_methods = java_sql_methods_re();
 
         walk_tree(tree.root_node(), source, &mut |node, src| {
-            if node.kind() == "method_invocation" {
-                if let Some(name) = node.child_by_field_name("name") {
-                    let name_text = &src[name.byte_range()];
-                    if sql_methods.is_match(name_text)
-                        && (name_text != "execute" || java_taint::is_plausible_jdbc_execute(node, src))
-                    {
-                        if let Some(args) = node.child_by_field_name("arguments") {
-                            if has_string_concat(args, src) {
-                                findings.push(make_finding(
-                                    _self.id(),
-                                    _self.severity(),
-                                    _self.cwe(),
-                                    "SQL query built with string concatenation — use parameterized queries or prepared statements",
-                                    node,
-                                    src,
-                                ));
-                            }
-                        }
-                    }
-                }
+            if node.kind() != "method_invocation" {
+                return;
+            }
+            let Some(name) = node.child_by_field_name("name") else {
+                return;
+            };
+            let name_text = &src[name.byte_range()];
+            let jdbc_or_jpa = sql_methods.is_match(name_text)
+                && (name_text != "execute" || java_taint::is_plausible_jdbc_execute(node, src));
+            if !jdbc_or_jpa && !java_taint::is_jdbc_template_sql_call(node, src) {
+                return;
+            }
+            // Only the SQL text (the first argument) matters: later arguments are
+            // row mappers, result classes, flags or values bound to `?`.
+            let Some(sql) = crate::rules::java_primitives::args_of(node).into_iter().next() else {
+                return;
+            };
+            if java_sql_text::is_dynamic_sql(sql, src) {
+                findings.push(make_finding(
+                    _self.id(),
+                    _self.severity(),
+                    _self.cwe(),
+                    "SQL query built with string concatenation — use parameterized queries or prepared statements",
+                    node,
+                    src,
+                ));
             }
         });
         findings
@@ -408,7 +280,7 @@ impl_rule! {
                                 if let Some(args) = node.child_by_field_name("arguments") {
                                     if let Some(first_arg) = args.named_child(0) {
                                         if !is_literal(first_arg)
-                                            && !java_flow::sink_args_safe(node, src, false)
+                                            && !java_flow::sink_args_safe(node, src, false, &[])
                                         {
                                             findings.push(make_finding(
                                                 _self.id(),
@@ -435,7 +307,7 @@ impl_rule! {
                         if let Some(args) = node.child_by_field_name("arguments") {
                             if let Some(first_arg) = args.named_child(0) {
                                 if !is_literal(first_arg)
-                                    && !java_flow::sink_args_safe(node, src, false)
+                                    && !java_flow::sink_args_safe(node, src, false, &[])
                                 {
                                     findings.push(make_finding(
                                         _self.id(),
@@ -471,7 +343,6 @@ impl_rule! {
     fn check(_self, source, tree) {
 
         let mut findings = Vec::new();
-        let declared_types = collect_declared_types(tree.root_node(), source);
 
         walk_tree(tree.root_node(), source, &mut |node, src| {
             if node.kind() == "method_invocation" {
@@ -479,7 +350,7 @@ impl_rule! {
                     let name_text = &src[name.byte_range()];
 
                     // ObjectInputStream.readObject() or XMLDecoder.readObject()
-                    if name_text == "readObject" {
+                    if matches!(name_text, "readObject" | "readUnshared") {
                         if let Some(obj) = node.child_by_field_name("object") {
                             let obj_text = &src[obj.byte_range()];
                             // Receiver references the dangerous type directly (e.g.
@@ -489,11 +360,33 @@ impl_rule! {
                             // deserialization classes.
                             let receiver_is_unsafe = obj_text.contains("ObjectInputStream")
                                 || obj_text.contains("XMLDecoder")
-                                || declared_types
-                                    .get(obj_text)
-                                    .map(|ty| ty == "ObjectInputStream" || ty == "XMLDecoder")
-                                    .unwrap_or(false);
-                            if receiver_is_unsafe {
+                                || java_scope::declared_type_at(node, obj_text, src)
+                                    .map(|ty| {
+                                        let ty = ty.as_str();
+                                        ty == "ObjectInputStream"
+                                            || ty == "XMLDecoder"
+                                            || java_deser::is_same_file_ois_subclass(
+                                                tree.root_node(),
+                                                src,
+                                                ty,
+                                            )
+                                    })
+                                    .unwrap_or(false)
+                                || (obj.kind() == "object_creation_expression"
+                                    && obj.child_by_field_name("type").is_some_and(|t| {
+                                        java_deser::is_same_file_ois_subclass(
+                                            tree.root_node(),
+                                            src,
+                                            &src[t.byte_range()],
+                                        )
+                                    }));
+                            if receiver_is_unsafe
+                                && !java_deser::ois_receiver_is_filtered(
+                                    node,
+                                    src,
+                                    tree.root_node(),
+                                )
+                            {
                                 findings.push(make_finding(
                                     _self.id(),
                                     _self.severity(),
@@ -506,11 +399,15 @@ impl_rule! {
                         }
                     }
 
-                    // Yaml.load() (not safeLoad)
-                    if name_text == "load" {
+                    // Yaml.load() (not safeLoad); a Yaml built with a SafeConstructor
+                    // only instantiates plain types.
+                    if matches!(name_text, "load" | "loadAll" | "loadAs") {
                         if let Some(obj) = node.child_by_field_name("object") {
                             let obj_text = &src[obj.byte_range()];
-                            if obj_text.contains("Yaml") || obj_text.contains("yaml") {
+                            let yaml_receiver = obj_text.contains("Yaml")
+                                || obj_text.contains("yaml")
+                                || java_scope::declared_type_at(node, obj_text, src).is_some_and(|t| t == "Yaml");
+                            if yaml_receiver && !java_deser::yaml_receiver_is_safe(node, src) {
                                 findings.push(make_finding(
                                     _self.id(),
                                     _self.severity(),
@@ -544,7 +441,6 @@ impl_rule! {
     fn check(_self, source, tree) {
 
         let mut findings = Vec::new();
-        let declared_types = collect_declared_types(tree.root_node(), source);
 
         walk_tree(tree.root_node(), source, &mut |node, src| {
             // new URL(variable)
@@ -553,17 +449,15 @@ impl_rule! {
                     let type_text = &src[type_node.byte_range()];
                     if type_text == "URL" {
                         if let Some(args) = node.child_by_field_name("arguments") {
-                            if let Some(first_arg) = args.named_child(0) {
-                                if !is_literal(first_arg) {
-                                    findings.push(make_finding(
-                                        _self.id(),
-                                        _self.severity(),
-                                        _self.cwe(),
-                                        "new URL() with dynamic argument — validate and allowlist target hosts to prevent SSRF",
-                                        node,
-                                        src,
-                                    ));
-                                }
+                            if url_target_arg(args, src).is_some() {
+                                findings.push(make_finding(
+                                    _self.id(),
+                                    _self.severity(),
+                                    _self.cwe(),
+                                    "new URL() with dynamic argument — validate and allowlist target hosts to prevent SSRF",
+                                    node,
+                                    src,
+                                ));
                             }
                         }
                     }
@@ -590,10 +484,8 @@ impl_rule! {
                             // `myTemplate`) are not flagged.
                             let receiver_is_rest_template = obj_text.contains("RestTemplate")
                                 || obj_text == "restTemplate"
-                                || declared_types
-                                    .get(obj_text)
-                                    .map(|ty| ty == "RestTemplate")
-                                    .unwrap_or(false);
+                                || crate::rules::java_scope::declared_type_at(obj, obj_text, src)
+                                    .is_some_and(|ty| ty == "RestTemplate");
                             if receiver_is_rest_template {
                                 if let Some(args) = node.child_by_field_name("arguments") {
                                     if let Some(first_arg) = args.named_child(0) {
@@ -642,20 +534,20 @@ impl_rule! {
                     let type_text = &src[type_node.byte_range()];
                     if type_text == "File" || type_text == "FileInputStream" {
                         if let Some(args) = node.child_by_field_name("arguments") {
-                            if let Some(first_arg) = args.named_child(0) {
-                                if !is_literal(first_arg) {
-                                    findings.push(make_finding(
-                                        _self.id(),
-                                        _self.severity(),
-                                        _self.cwe(),
-                                        &format!(
-                                            "new {}() with dynamic path — sanitize input to prevent path traversal",
-                                            type_text
-                                        ),
-                                        node,
-                                        src,
-                                    ));
-                                }
+                            if file_path_arg(args, src).is_some()
+                                && !java_pathguard::sink_is_guarded(node, src)
+                            {
+                                findings.push(make_finding(
+                                    _self.id(),
+                                    _self.severity(),
+                                    _self.cwe(),
+                                    &format!(
+                                        "new {}() with dynamic path — sanitize input to prevent path traversal",
+                                        type_text
+                                    ),
+                                    node,
+                                    src,
+                                ));
                             }
                         }
                     }
@@ -672,7 +564,7 @@ impl_rule! {
                             if obj_text == "Paths" || obj_text == "Path" {
                                 if let Some(args) = node.child_by_field_name("arguments") {
                                     if let Some(first_arg) = args.named_child(0) {
-                                        if !is_literal(first_arg) {
+                                        if !is_literal(first_arg) && !java_pathguard::sink_is_guarded(node, src) {
                                             findings.push(make_finding(
                                                 _self.id(),
                                                 _self.severity(),
@@ -695,62 +587,8 @@ impl_rule! {
     }
 }
 
-// ─── Rule 6: no-weak-crypto ────────────────────────────────────────────────
-
-pub struct NoWeakCrypto;
-
-impl_rule! {
-    NoWeakCrypto,
-    id = "java/no-weak-crypto",
-    severity = Severity::Medium,
-    cwe = Some("CWE-327"),
-    description = "Use of weak cryptographic algorithm",
-    language = Language::Java,
-    fn check(_self, source, tree) {
-
-        let mut findings = Vec::new();
-        let weak_algo = java_weak_algo_re();
-
-        walk_tree(tree.root_node(), source, &mut |node, src| {
-            if node.kind() == "method_invocation" {
-                if let Some(name) = node.child_by_field_name("name") {
-                    let name_text = &src[name.byte_range()];
-                    if name_text == "getInstance" {
-                        if let Some(obj) = node.child_by_field_name("object") {
-                            let obj_text = &src[obj.byte_range()];
-                            if obj_text == "Cipher"
-                                || obj_text == "MessageDigest"
-                                || obj_text == "SecretKeyFactory"
-                                || obj_text == "KeyGenerator"
-                            {
-                                if let Some(args) = node.child_by_field_name("arguments") {
-                                    if let Some(first_arg) = args.named_child(0) {
-                                        let arg_text = &src[first_arg.byte_range()];
-                                        if weak_algo.is_match(arg_text) {
-                                            findings.push(make_finding(
-                                                _self.id(),
-                                                _self.severity(),
-                                                _self.cwe(),
-                                                &format!(
-                                                    "{}.getInstance({}) uses a weak algorithm — use AES-GCM, SHA-256, or stronger",
-                                                    obj_text, arg_text
-                                                ),
-                                                node,
-                                                src,
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        findings
-
-    }
-}
+// Rule 6, java/no-weak-crypto, lives in java_primitives.rs (WeakCipher) next to
+// java/weak-hash, which took over the MessageDigest half of it.
 
 // ─── Rule: pq-vulnerable-crypto ───────────────────────────────────────────
 
@@ -819,7 +657,7 @@ pub struct PqVulnerableCrypto;
 impl_rule! {
     PqVulnerableCrypto,
     id = "java/pq-vulnerable-crypto",
-    severity = Severity::High,
+    severity = Severity::Low,
     cwe = Some("CWE-327"),
     description = "Use of quantum-vulnerable cryptographic algorithm (RSA/EC/DSA/DH/Ed25519/X25519)",
     language = Language::Java,
@@ -1018,29 +856,59 @@ impl_rule! {
     cwe = Some("CWE-611"),
     description = "XML parser created without disabling external entities (XXE)",
     language = Language::Java,
-    fn check(_self, source, _tree) {
+    fn check(_self, source, tree) {
 
         let mut findings = Vec::new();
-        let factory_pattern = java_xxe_factory_re();
-        let secure_pattern = java_xxe_secure_re();
-
-        // Simple heuristic: if a factory is created but no setFeature is called
-        // in the same file, flag it.
-        if factory_pattern.is_match(source) && !secure_pattern.is_match(source) {
-            for matched in factory_pattern.find_iter(source) {
-                findings.push(make_finding_from_offsets(
-                    _self.id(),
-                    _self.severity(),
-                    _self.cwe(),
-                    "XML parser factory created without disabling external entities — set feature to prevent XXE attacks",
-                    source,
-                    matched.start(),
-                    matched.end(),
-                ));
+        walk_tree(tree.root_node(), source, &mut |node, source| {
+            let Some(kind) = xxe_creation_kind(node, source) else { return };
+            if !java_taint::xxe_creation_unhardened(node, source) {
+                return;
             }
-        }
+            findings.push(make_finding(
+                _self.id(),
+                _self.severity(),
+                _self.cwe(),
+                &format!("{kind} created without a complete XXE fix — disable DOCTYPE (disallow-doctype-decl), set SUPPORT_DTD=false or ACCESS_EXTERNAL_DTD=\"\" on this same object"),
+                node,
+                source,
+            ));
+        });
         findings
 
+    }
+}
+
+/// The XML parser object a node creates, when it is one `java/no-xxe` judges:
+/// a JAXP/StAX factory `newInstance()`, `XMLReaderFactory.createXMLReader()`
+/// or `new SAXReader()` / `new SAXBuilder()`.
+fn xxe_creation_kind(node: tree_sitter::Node<'_>, source: &str) -> Option<&'static str> {
+    const FACTORIES: &[&str] = &[
+        "DocumentBuilderFactory",
+        "SAXParserFactory",
+        "XMLInputFactory",
+        "TransformerFactory",
+        "SchemaFactory",
+    ];
+    let text = |n: tree_sitter::Node<'_>| source.get(n.byte_range()).unwrap_or("");
+    match node.kind() {
+        "method_invocation" => {
+            let name = text(node.child_by_field_name("name")?);
+            let receiver = text(node.child_by_field_name("object")?);
+            let last = receiver.rsplit('.').next().unwrap_or("");
+            if matches!(name, "newInstance" | "newFactory") {
+                FACTORIES.iter().find(|f| **f == last).copied()
+            } else if name == "createXMLReader" && last == "XMLReaderFactory" {
+                Some("XMLReader")
+            } else {
+                None
+            }
+        }
+        "object_creation_expression" => {
+            let ty = text(node.child_by_field_name("type")?);
+            let ty = ty.rsplit('.').next().unwrap_or("");
+            matches!(ty, "SAXReader" | "SAXBuilder").then_some("XML reader")
+        }
+        _ => None,
     }
 }
 
@@ -1058,7 +926,6 @@ impl_rule! {
     fn check(_self, source, tree) {
 
         let mut findings = Vec::new();
-        let declared_types = collect_declared_types(tree.root_node(), source);
 
         // Flag `http.csrf().disable()` / `http.csrf(c -> c.disable())` only when
         // the builder chain is rooted in a verified Spring `HttpSecurity`
@@ -1085,7 +952,7 @@ impl_rule! {
                 return;
             }
             // Verify the chain root is an HttpSecurity instance.
-            if !chain_root_is_http_security(node, src, &declared_types) {
+            if !chain_root_is_http_security(node, src) {
                 return;
             }
             findings.push(make_finding(
@@ -1130,11 +997,17 @@ impl_rule! {
                             let obj_text = &src[obj.byte_range()];
                             // Match response.getWriter().write/println, out.write/println,
                             // or PrintWriter.write/println
-                            if obj_text.contains("getWriter()")
-                                || obj_text == "out"
-                                || obj_text.contains("PrintWriter")
+                            let named_writer = obj_text == "out"
                                 || obj_text == "writer"
                                 || obj_text == "pw"
+                                || obj_text.contains("PrintWriter");
+                            if obj_text.contains("getWriter()")
+                                || (named_writer
+                                    && writer_reaches_response(
+                                        obj,
+                                        src,
+                                        tree.root_node(),
+                                    ))
                             {
                                 if let Some(args) = node.child_by_field_name("arguments") {
                                     // `format`/`printf` interpolate every argument, so any
@@ -1155,7 +1028,7 @@ impl_rule! {
                                     if let Some(_first_arg) = dynamic_arg {
                                         // Flag if an argument is not a pure literal
                                         // (i.e. it's a variable, concatenation, method call, etc.)
-                                        if !java_flow::sink_args_safe(node, src, true)
+                                        if !java_flow::sink_args_safe(node, src, true, &[])
                                         {
                                             let mut f = make_finding(
                                                 _self.id(),
@@ -1205,8 +1078,31 @@ const HTML_ENCODER_METHODS: &[&str] = &[
     "htmlEscape",
 ];
 
-/// True when every operand of `node` is a literal or a call to a known
-/// output encoder, so the written value cannot carry markup.
+/// Java primitive/boxed numeric and boolean types whose string representation
+/// contains only digits, signs, decimal points, or `true`/`false` — never HTML markup.
+fn is_non_markup_java_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "int"
+            | "long"
+            | "short"
+            | "byte"
+            | "double"
+            | "float"
+            | "boolean"
+            | "Integer"
+            | "Long"
+            | "Short"
+            | "Byte"
+            | "Double"
+            | "Float"
+            | "Boolean"
+    )
+}
+
+/// True when every operand of `node` is a literal, a primitive/boxed numeric or
+/// boolean value, or a call to a known output encoder, so the written value
+/// cannot carry markup.
 fn is_encoded_or_constant_output(node: tree_sitter::Node, src: &str) -> bool {
     match node.kind() {
         "parenthesized_expression" => node
@@ -1222,9 +1118,28 @@ fn is_encoded_or_constant_output(node: tree_sitter::Node, src: &str) -> bool {
                     .child_by_field_name("right")
                     .is_some_and(|n| is_encoded_or_constant_output(n, src))
         }
-        "method_invocation" => node
-            .child_by_field_name("name")
-            .is_some_and(|name| HTML_ENCODER_METHODS.contains(&&src[name.byte_range()])),
+        "identifier" => {
+            let name = &src[node.byte_range()];
+            crate::rules::java_scope::declared_type_at_strict(node, name, src)
+                .is_some_and(|ty| is_non_markup_java_type(&ty))
+        }
+        "array_access" => node
+            .child_by_field_name("array")
+            .filter(|a| a.kind() == "identifier")
+            .is_some_and(|a| {
+                let name = &src[a.byte_range()];
+                crate::rules::java_scope::declared_type_at_strict(a, name, src)
+                    .and_then(|ty| ty.strip_suffix("[]").map(|s| s.trim().to_string()))
+                    .is_some_and(|elem_ty| is_non_markup_java_type(&elem_ty))
+            }),
+        "method_invocation" => {
+            let name = node
+                .child_by_field_name("name")
+                .map(|n| &src[n.byte_range()])
+                .unwrap_or("");
+            HTML_ENCODER_METHODS.contains(&name)
+                || crate::rules::java_sink_args::is_digits_only_call(node, src)
+        }
         _ => is_literal(node),
     }
 }
@@ -1396,6 +1311,22 @@ fn java_taint_command_injection_desc(src: &str, sink: &str) -> String {
     format!("{src} reaches {sink} — untrusted input can inject OS commands")
 }
 
+fn java_taint_path_traversal_desc(src: &str, sink: &str) -> String {
+    format!("{src} reaches {sink} — untrusted input can read or write files outside the intended directory")
+}
+
+fn java_taint_argument_injection_desc(src: &str, sink: &str) -> String {
+    format!("{src} reaches {sink} — untrusted input can be read as an option of the fixed program (argument injection)")
+}
+
+fn java_taint_ldap_injection_desc(src: &str, sink: &str) -> String {
+    format!("{src} reaches {sink} — untrusted input can alter the LDAP query")
+}
+
+fn java_taint_xpath_injection_desc(src: &str, sink: &str) -> String {
+    format!("{src} reaches {sink} — untrusted input can alter the XPath query")
+}
+
 fn java_taint_ssrf_desc(src: &str, sink: &str) -> String {
     format!("{src} reaches {sink} — untrusted input can drive server-side request forgery")
 }
@@ -1404,8 +1335,70 @@ fn java_taint_unsafe_deserialization_desc(src: &str, sink: &str) -> String {
     format!("{src} reaches {sink} — untrusted input can trigger unsafe deserialization")
 }
 
+fn java_taint_trust_boundary_desc(src: &str, sink: &str) -> String {
+    format!("{src} reaches {sink} — unvalidated request data is stored in the trusted session")
+}
+
+// --- expression-language, JNDI and log injection (issue #642) ---
+
+fn java_taint_expression_language_injection_desc(src: &str, sink: &str) -> String {
+    format!("{src} reaches {sink} — untrusted input can run arbitrary code through the expression evaluator")
+}
+
+fn java_taint_jndi_injection_desc(src: &str, sink: &str) -> String {
+    format!("{src} reaches {sink} — untrusted input can steer a JNDI lookup to an attacker-controlled server")
+}
+
+fn java_taint_log_injection_desc(src: &str, sink: &str) -> String {
+    format!("{src} reaches {sink} — untrusted input with CR/LF can forge log entries")
+}
+
+// --- end expression-language, JNDI and log injection ---
+
+fn java_taint_xxe_desc(src: &str, sink: &str) -> String {
+    format!("{src} reaches {sink} — untrusted XML can read local files or reach internal hosts through external entities")
+}
+
+fn java_taint_xss_desc(src: &str, sink: &str) -> String {
+    format!(
+        "{src} reaches {sink} — untrusted input can inject script into the page (reflected XSS)"
+    )
+}
+
+fn java_taint_open_redirect_desc(src: &str, sink: &str) -> String {
+    format!("{src} reaches {sink} — untrusted input can send users to an attacker-chosen site")
+}
+
 fn java_taint_meta(rule_id: &str) -> Option<JavaTaintRuleMeta<'static>> {
     match rule_id {
+        // XXE, reflected XSS and open redirect (see `java_taint/guards.rs`).
+        "java/taint-xxe" => Some(JavaTaintRuleMeta {
+            rule_id: "java/taint-xxe",
+            severity: Severity::High,
+            cwe: Some("CWE-611"),
+            fix_suggestion: Some(
+                "On the factory that created the parser, set disallow-doctype-decl to true (or FEATURE_SECURE_PROCESSING plus ACCESS_EXTERNAL_DTD set to the empty string) before parsing untrusted XML",
+            ),
+            format_description: java_taint_xxe_desc,
+        }),
+        "java/taint-xss" => Some(JavaTaintRuleMeta {
+            rule_id: "java/taint-xss",
+            severity: Severity::High,
+            cwe: Some("CWE-79"),
+            fix_suggestion: Some(
+                "HTML-encode request data before writing it to the response (OWASP Encode.forHtml, StringEscapeUtils.escapeHtml4, HtmlUtils.htmlEscape) or render it through an auto-escaping template",
+            ),
+            format_description: java_taint_xss_desc,
+        }),
+        "java/taint-open-redirect" => Some(JavaTaintRuleMeta {
+            rule_id: "java/taint-open-redirect",
+            severity: Severity::Medium,
+            cwe: Some("CWE-601"),
+            fix_suggestion: Some(
+                "Redirect only to a fixed path or to a target found in an allow-list; reject request values that are not in it before redirecting",
+            ),
+            format_description: java_taint_open_redirect_desc,
+        }),
         "java/taint-sql-injection" => Some(JavaTaintRuleMeta {
             rule_id: "java/taint-sql-injection",
             severity: Severity::Critical,
@@ -1424,6 +1417,42 @@ fn java_taint_meta(rule_id: &str) -> Option<JavaTaintRuleMeta<'static>> {
             ),
             format_description: java_taint_command_injection_desc,
         }),
+        "java/taint-argument-injection" => Some(JavaTaintRuleMeta {
+            rule_id: "java/taint-argument-injection",
+            severity: Severity::Medium,
+            cwe: Some("CWE-88"),
+            fix_suggestion: Some(
+                "Do not pass request data to a command-line tool as an argument; use a fixed argument list, validate against an allowlist, or end the options with `--`",
+            ),
+            format_description: java_taint_argument_injection_desc,
+        }),
+        "java/taint-path-traversal" => Some(JavaTaintRuleMeta {
+            rule_id: "java/taint-path-traversal",
+            severity: Severity::High,
+            cwe: Some("CWE-22"),
+            fix_suggestion: Some(
+                "Do not build file paths from request data; map a request value to a fixed file through an allowlist or a generated identifier",
+            ),
+            format_description: java_taint_path_traversal_desc,
+        }),
+        "java/taint-ldap-injection" => Some(JavaTaintRuleMeta {
+            rule_id: "java/taint-ldap-injection",
+            severity: Severity::High,
+            cwe: Some("CWE-90"),
+            fix_suggestion: Some(
+                "Pass request values as filter arguments (search(name, \"(uid={0})\", new Object[] { value }, controls)) instead of concatenating them into the filter",
+            ),
+            format_description: java_taint_ldap_injection_desc,
+        }),
+        "java/taint-xpath-injection" => Some(JavaTaintRuleMeta {
+            rule_id: "java/taint-xpath-injection",
+            severity: Severity::High,
+            cwe: Some("CWE-643"),
+            fix_suggestion: Some(
+                "Bind request values through an XPathVariableResolver and a $name variable instead of concatenating them into the expression",
+            ),
+            format_description: java_taint_xpath_injection_desc,
+        }),
         "java/taint-ssrf" => Some(JavaTaintRuleMeta {
             rule_id: "java/taint-ssrf",
             severity: Severity::High,
@@ -1440,6 +1469,44 @@ fn java_taint_meta(rule_id: &str) -> Option<JavaTaintRuleMeta<'static>> {
             ),
             format_description: java_taint_unsafe_deserialization_desc,
         }),
+        "java/taint-trust-boundary" => Some(JavaTaintRuleMeta {
+            rule_id: "java/taint-trust-boundary",
+            severity: Severity::Medium,
+            cwe: Some("CWE-501"),
+            fix_suggestion: Some(
+                "Validate or normalise request data before storing it in the session, and keep untrusted values out of attribute names",
+            ),
+            format_description: java_taint_trust_boundary_desc,
+        }),
+        // --- expression-language, JNDI and log injection (issue #642) ---
+        "java/taint-expression-language-injection" => Some(JavaTaintRuleMeta {
+            rule_id: "java/taint-expression-language-injection",
+            severity: Severity::Critical,
+            cwe: Some("CWE-917"),
+            fix_suggestion: Some(
+                "Never build an expression from request data; bind values as variables, or evaluate with a SimpleEvaluationContext (SpEL) and a fixed expression",
+            ),
+            format_description: java_taint_expression_language_injection_desc,
+        }),
+        "java/taint-jndi-injection" => Some(JavaTaintRuleMeta {
+            rule_id: "java/taint-jndi-injection",
+            severity: Severity::High,
+            cwe: Some("CWE-74"),
+            fix_suggestion: Some(
+                "Map the request value to a fixed JNDI name through an allow-list before the lookup, or check it against a constant prefix such as java:comp/env/",
+            ),
+            format_description: java_taint_jndi_injection_desc,
+        }),
+        "java/taint-log-injection" => Some(JavaTaintRuleMeta {
+            rule_id: "java/taint-log-injection",
+            severity: Severity::Medium,
+            cwe: Some("CWE-117"),
+            fix_suggestion: Some(
+                "Strip or escape CR and LF before logging request data (replaceAll(\"[\\r\\n]\", \"_\") or StringEscapeUtils.escapeJava); parameterised logging alone does not do this",
+            ),
+            format_description: java_taint_log_injection_desc,
+        }),
+        // --- end expression-language, JNDI and log injection ---
         _ => None,
     }
 }
@@ -1512,7 +1579,9 @@ pub fn run_java_taint_batched(
         };
         let raw = java_taint::analyze_tree(tree.root_node(), source, spec, None);
         for finding in raw {
-            findings.push(map_java_taint_finding(&meta, source, finding));
+            if java_taint::finding_belongs_to(rule_id, &finding) {
+                findings.push(map_java_taint_finding(&meta, source, finding));
+            }
         }
     }
 
@@ -1565,6 +1634,7 @@ fn run_java_taint_single(
     };
     let raw = java_taint::analyze_tree(tree.root_node(), source, spec, None);
     raw.into_iter()
+        .filter(|finding| java_taint::finding_belongs_to(rule_id, finding))
         .map(|finding| map_java_taint_finding(&meta, source, finding))
         .collect()
 }
@@ -1596,6 +1666,82 @@ impl_rule! {
     severity = Severity::Critical,
     cwe = Some("CWE-78"),
     description = "Untrusted Java servlet or Spring input reaches command execution sink",
+    language = Language::Java,
+    fn check(_self, source, tree) {
+        let spec = java_taint::java_taint_rule_specs()
+            .into_iter()
+            .find(|(id, _)| *id == _self.id())
+            .map(|(_, spec)| spec)
+            .unwrap_or_default();
+        run_java_taint_single(_self.id(), source, tree, &spec)
+    }
+}
+
+pub struct TaintArgumentInjection;
+
+impl_rule! {
+    TaintArgumentInjection,
+    id = "java/taint-argument-injection",
+    severity = Severity::Medium,
+    cwe = Some("CWE-88"),
+    description = "Untrusted Java servlet or Spring input reaches an argument of a fixed command-line program",
+    language = Language::Java,
+    fn check(_self, source, tree) {
+        let spec = java_taint::java_taint_rule_specs()
+            .into_iter()
+            .find(|(id, _)| *id == _self.id())
+            .map(|(_, spec)| spec)
+            .unwrap_or_default();
+        run_java_taint_single(_self.id(), source, tree, &spec)
+    }
+}
+
+pub struct TaintPathTraversal;
+
+impl_rule! {
+    TaintPathTraversal,
+    id = "java/taint-path-traversal",
+    severity = Severity::High,
+    cwe = Some("CWE-22"),
+    description = "Untrusted Java servlet or Spring input is used to build a file path",
+    language = Language::Java,
+    fn check(_self, source, tree) {
+        let spec = java_taint::java_taint_rule_specs()
+            .into_iter()
+            .find(|(id, _)| *id == _self.id())
+            .map(|(_, spec)| spec)
+            .unwrap_or_default();
+        run_java_taint_single(_self.id(), source, tree, &spec)
+    }
+}
+
+pub struct TaintLdapInjection;
+
+impl_rule! {
+    TaintLdapInjection,
+    id = "java/taint-ldap-injection",
+    severity = Severity::High,
+    cwe = Some("CWE-90"),
+    description = "Untrusted Java servlet or Spring input reaches an LDAP search filter",
+    language = Language::Java,
+    fn check(_self, source, tree) {
+        let spec = java_taint::java_taint_rule_specs()
+            .into_iter()
+            .find(|(id, _)| *id == _self.id())
+            .map(|(_, spec)| spec)
+            .unwrap_or_default();
+        run_java_taint_single(_self.id(), source, tree, &spec)
+    }
+}
+
+pub struct TaintXpathInjection;
+
+impl_rule! {
+    TaintXpathInjection,
+    id = "java/taint-xpath-injection",
+    severity = Severity::High,
+    cwe = Some("CWE-643"),
+    description = "Untrusted Java servlet or Spring input reaches an XPath expression",
     language = Language::Java,
     fn check(_self, source, tree) {
         let spec = java_taint::java_taint_rule_specs()
@@ -1645,6 +1791,132 @@ impl_rule! {
     }
 }
 
+pub struct TaintTrustBoundary;
+
+impl_rule! {
+    TaintTrustBoundary,
+    id = "java/taint-trust-boundary",
+    severity = Severity::Medium,
+    cwe = Some("CWE-501"),
+    description = "Request-derived data is stored in the HTTP session without validation",
+    language = Language::Java,
+    fn check(_self, source, tree) {
+        let spec = java_taint::java_taint_rule_specs()
+            .into_iter()
+            .find(|(id, _)| *id == _self.id())
+            .map(|(_, spec)| spec)
+            .unwrap_or_default();
+        run_java_taint_single(_self.id(), source, tree, &spec)
+    }
+}
+
+// --- expression-language, JNDI and log injection (issue #642) ---
+
+pub struct TaintExpressionLanguageInjection;
+
+impl_rule! {
+    TaintExpressionLanguageInjection,
+    id = "java/taint-expression-language-injection",
+    severity = Severity::Critical,
+    cwe = Some("CWE-917"),
+    description = "Untrusted Java servlet or Spring input is evaluated as an expression (SpEL, OGNL, MVEL, EL)",
+    language = Language::Java,
+    fn check(_self, source, tree) {
+        let spec = java_taint::java_taint_rule_specs()
+            .into_iter()
+            .find(|(id, _)| *id == _self.id())
+            .map(|(_, spec)| spec)
+            .unwrap_or_default();
+        run_java_taint_single(_self.id(), source, tree, &spec)
+    }
+}
+
+pub struct TaintJndiInjection;
+
+impl_rule! {
+    TaintJndiInjection,
+    id = "java/taint-jndi-injection",
+    severity = Severity::High,
+    cwe = Some("CWE-74"),
+    description = "Untrusted Java servlet or Spring input is used as a JNDI lookup name",
+    language = Language::Java,
+    fn check(_self, source, tree) {
+        let spec = java_taint::java_taint_rule_specs()
+            .into_iter()
+            .find(|(id, _)| *id == _self.id())
+            .map(|(_, spec)| spec)
+            .unwrap_or_default();
+        run_java_taint_single(_self.id(), source, tree, &spec)
+    }
+}
+
+pub struct TaintLogInjection;
+
+impl_rule! {
+    TaintLogInjection,
+    id = "java/taint-log-injection",
+    severity = Severity::Medium,
+    cwe = Some("CWE-117"),
+    description = "Untrusted Java servlet or Spring input is logged without neutralising CR and LF",
+    language = Language::Java,
+    fn check(_self, source, tree) {
+        let spec = java_taint::java_taint_rule_specs()
+            .into_iter()
+            .find(|(id, _)| *id == _self.id())
+            .map(|(_, spec)| spec)
+            .unwrap_or_default();
+        run_java_taint_single(_self.id(), source, tree, &spec)
+    }
+}
+
+// --- end expression-language, JNDI and log injection ---
+// ─── XXE, reflected XSS and open redirect taint rules ─────────────────────
+
+macro_rules! java_taint_rule {
+    ($name:ident, $id:literal, $sev:expr, $cwe:literal, $desc:literal) => {
+        pub struct $name;
+
+        impl_rule! {
+            $name,
+            id = $id,
+            severity = $sev,
+            cwe = Some($cwe),
+            description = $desc,
+            language = Language::Java,
+            fn check(_self, source, tree) {
+                let spec = java_taint::java_taint_rule_specs()
+                    .into_iter()
+                    .find(|(id, _)| *id == _self.id())
+                    .map(|(_, spec)| spec)
+                    .unwrap_or_default();
+                run_java_taint_single(_self.id(), source, tree, &spec)
+            }
+        }
+    };
+}
+
+java_taint_rule!(
+    TaintXxe,
+    "java/taint-xxe",
+    Severity::High,
+    "CWE-611",
+    "Untrusted XML reaches a Java parser whose factory has no XXE hardening"
+);
+java_taint_rule!(
+    TaintXss,
+    "java/taint-xss",
+    Severity::High,
+    "CWE-79",
+    "Untrusted Java servlet or Spring input is written to the response without HTML encoding"
+);
+java_taint_rule!(
+    TaintOpenRedirect,
+    "java/taint-open-redirect",
+    Severity::Medium,
+    "CWE-601",
+    "Untrusted Java servlet or Spring input decides a redirect target without an allow-list"
+);
+
 #[cfg(test)]
 mod precision_tests {
     use super::*;
@@ -1666,6 +1938,26 @@ mod precision_tests {
         let findings = run(&NoSqlInjection, src);
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].line, 4);
+    }
+
+    #[test]
+    fn sql_built_from_request_reads_is_left_to_taint() {
+        // Request input folded into a local in the same method is the taint
+        // rule's case (it sees constant replacement); a parameter is not.
+        let src = r#"class C {
+            void a(javax.servlet.http.HttpServletRequest request, java.sql.Statement s) throws Exception {
+                String bar = request.getParameter("x");
+                String sql = "SELECT * FROM t WHERE a = '" + bar + "'";
+                s.executeQuery(sql);
+            }
+            void b(String name, java.sql.Statement s) throws Exception {
+                String sql = "SELECT * FROM t WHERE a = '" + name + "'";
+                s.executeQuery(sql);
+            }
+        }"#;
+        let findings = run(&NoSqlInjection, src);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].line, 9);
     }
 
     #[test]
@@ -1792,6 +2084,48 @@ mod precision_tests {
         }"#;
         let lines: Vec<usize> = run(&NoXss, src).iter().map(|f| f.line).collect();
         assert_eq!(lines, vec![5, 8], "{lines:?}");
+    }
+
+    #[test]
+    fn xss_numbers_class_names_and_own_cookies_cannot_carry_markup() {
+        // Numbers, booleans and class names are not markup; a cookie the servlet builds from
+        // such constants is not the request's cookie. Each unsafe twin below keeps a finding.
+        let src = r#"class C {
+            void ok_number(javax.servlet.http.HttpServletRequest req, javax.servlet.http.HttpServletResponse response) throws Exception {
+                int n = Integer.parseInt(req.getParameter("p"));
+                response.getWriter().println("n=" + n);
+            }
+            void ok_len(javax.servlet.http.HttpServletRequest req, javax.servlet.http.HttpServletResponse response) throws Exception {
+                response.getWriter().println("len " + req.getParameter("p").length());
+            }
+            void ok_cookie(javax.servlet.http.HttpServletRequest req, javax.servlet.http.HttpServletResponse response) throws Exception {
+                float r = new java.util.Random().nextFloat();
+                Cookie c = new Cookie("n" + this.getClass().getName(), Float.toString(r));
+                c.setPath(req.getRequestURI());
+                response.getWriter().println(c.getName() + c.getValue());
+            }
+            void tp_cookie_from_request(javax.servlet.http.HttpServletRequest req, javax.servlet.http.HttpServletResponse response) throws Exception {
+                Cookie c = new Cookie("n", req.getParameter("p"));
+                response.getWriter().println(c.getValue());
+            }
+            void tp_cookie_set(javax.servlet.http.HttpServletRequest req, javax.servlet.http.HttpServletResponse response) throws Exception {
+                Cookie c = new Cookie("n", "v");
+                c.setValue(req.getParameter("p"));
+                response.getWriter().println(c.getValue());
+            }
+            void tp_path(javax.servlet.http.HttpServletRequest req, javax.servlet.http.HttpServletResponse response) throws Exception {
+                Cookie c = new Cookie("n", "v");
+                c.setPath(req.getRequestURI());
+                response.getWriter().println(c.getPath());
+            }
+            void tp_buffer(javax.servlet.http.HttpServletRequest req, javax.servlet.http.HttpServletResponse response) throws Exception {
+                char[] buf = new char[64];
+                int n = req.getReader().read(buf);
+                response.getWriter().write(buf, 0, n);
+            }
+        }"#;
+        let lines: Vec<usize> = run(&NoXss, src).iter().map(|f| f.line).collect();
+        assert_eq!(lines, vec![17, 22, 27, 32], "{lines:?}");
     }
 
     #[test]

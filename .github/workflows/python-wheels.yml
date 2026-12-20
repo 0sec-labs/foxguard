@@ -38,7 +38,7 @@ jobs:
           python-version: "3.9"
       - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
         with:
-          toolchain: "1.88.0"
+          toolchain: "1.90.0"
           targets: ${{ matrix.target }}
       - uses: actions/cache@v5
         with:
@@ -51,7 +51,7 @@ jobs:
         with:
           maturin-version: "1.15.0"
           target: ${{ matrix.target }}
-          rust-toolchain: "1.88.0"
+          rust-toolchain: "1.90.0"
           manylinux: ${{ matrix.compatibility }}
           args: --release --locked --out dist
       - name: Install and exercise wheel
