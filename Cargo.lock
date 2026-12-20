@@ -657,9 +657,9 @@ checksum = "a4ae5f15dda3c708c0ade84bfee31ccab44a3da4f88015ed22f63732abe300c8"
 
 [[package]]
 name = "dekobon-tree-sitter-groovy"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbb86ad64782b56bb9f3b28db97ae60f70068f23ac70989571bc443611067af7"
+checksum = "040d5ddbfe523b53f354c5c86f60bbedcf7eab55fff53a51ad96bb7788be9032"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -2920,7 +2920,7 @@ dependencies = [
  "parking_lot",
  "rustix",
  "signal-hook",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
