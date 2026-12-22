@@ -121,6 +121,7 @@ fn scan_target_branch_files_with_warnings(
             ScanResult {
                 findings: Vec::new(),
                 files_scanned: 0,
+                eval_digests: Default::default(),
                 stats: ScanStats::default(),
                 duration: std::time::Duration::ZERO,
             },
@@ -333,6 +334,7 @@ pub fn run_diff_with_coccinelle_warnings(
                 ScanResult {
                     findings: Vec::new(),
                     files_scanned: current_result.files_scanned,
+                    eval_digests: Default::default(),
                     stats: current_result.stats,
                     duration: current_result.duration,
                 },
@@ -385,6 +387,7 @@ pub fn run_diff_with_coccinelle_warnings(
         (
             ScanResult {
                 findings: Vec::new(), // not used; diff_result has everything
+                eval_digests: current_result.eval_digests,
                 files_scanned: current_files_scanned,
                 stats: current_stats,
                 duration: current_duration,

@@ -392,6 +392,34 @@ pub fn make_finding_from_offsets(
     }
 }
 
+/// Evidence of outside control, ordered so that combining expressions keeps
+/// the strongest source. Unknown input always outweighs configuration.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum InputSource {
+    Internal,
+    Environment,
+    Cli,
+    Unknown,
+    External,
+    Request,
+}
+
+impl InputSource {
+    pub(super) fn annotate(self, finding: &mut Finding) {
+        let (tag, confidence) = match self {
+            Self::Internal => ("source:internal", 0.30),
+            Self::Environment => ("source:environment", 0.40),
+            Self::Cli => ("source:cli", 0.45),
+            Self::Unknown => ("source:unknown", 0.70),
+            Self::External => ("source:external", 0.95),
+            Self::Request => ("source:request", 1.0),
+        };
+        // Preserve any weaker confidence already assigned by the flow engine.
+        finding.confidence = finding.confidence.min(confidence);
+        finding.tags.push(tag.into());
+    }
+}
+
 /// Map a taint hop count to a confidence score.
 ///
 /// The curve is intentionally coarse:

@@ -136,6 +136,242 @@ fn copy_fixture_to(dir: &Path, fixture_name: &str, relative_path: &str) -> PathB
     dest
 }
 
+mod precision {
+    use super::*;
+
+    // Exercise the underlying detectors, including checks reserved for strict.
+    fn scan(filename: &str, source: &str) -> Vec<serde_json::Value> {
+        let temp = TempDir::new().unwrap();
+        let target = temp.path().join(filename);
+        fs::write(&target, source).unwrap();
+        let output = foxguard_cmd_isolated()
+            .arg(target)
+            .args(["-f", "json", "--profile", "strict"])
+            .output()
+            .unwrap();
+        scan_json_findings_from_slice(&output.stdout)
+    }
+
+    fn lines(filename: &str, source: &str, rule: &str) -> Vec<u64> {
+        let mut found: Vec<_> = scan(filename, source)
+            .into_iter()
+            .filter(|f| f["rule_id"] == rule)
+            .map(|f| f["line"].as_u64().unwrap())
+            .collect();
+        found.sort_unstable();
+        found
+    }
+
+    #[test]
+    fn sql_exec_is_not_shell_exec() {
+        let source = r#"print(f"docker exec {container} status")
+out.write("ip netns exec %s" % name)
+cmd = "kubectl exec " + pod
+cmd = "docker exec {}".format(container)
+cur.execute(f"SELECT * FROM items WHERE id = ?")
+cur.execute(f"EXEC {proc}")
+cur.execute("EXEC dbo.lookup " + name)
+cur.executemany("EXECUTE {} ".format(proc), rows)
+cur.execute("EXEC %s" % proc)
+cur.execute("SELECT ?", f"exec {name}")
+query = f"SELECT * FROM items WHERE id = {item}"
+query = f"exec {cmd}; DELETE FROM items WHERE id = {item}"
+"#;
+        assert_eq!(
+            lines("queries.py", source, "py/no-sql-injection"),
+            [6, 7, 8, 9, 11, 12]
+        );
+    }
+
+    #[test]
+    fn node_executable_requires_safe_argv_and_options() {
+        let source = r#"const tool = "node";
+exec(tool);
+spawn(tool, ["--version"]);
+spawnSync(process.execPath, ["cli.js", arg], { stdio: "inherit", shell: false });
+execFileSync(process.execPath, ["-e", "console.log(1)"]);
+spawn(process.execPath, ["-e", code]);
+spawn(process.execPath, ["cli.js", arg], {shell: true});
+spawn(process.execPath, ["cli.js", arg], {...opts});
+spawn(process.execPath, ["cli.js", arg], {[key]: value});
+spawn(process.execPath, [script]);
+spawn(tool, ["-e", code]);
+function run(tool) { exec(tool); }
+exec(process.execPath);
+"#;
+        assert_eq!(
+            lines("run.js", source, "js/no-command-injection"),
+            [6, 7, 8, 9, 10, 11, 12, 13]
+        );
+        for source in [
+            "function run(process) { spawn(process.execPath, ['cli.js']); }",
+            "process.execPath = custom; spawn(process.execPath, ['cli.js']);",
+            "let tool = 'node'; exec(tool);",
+        ] {
+            assert_eq!(lines("run.ts", source, "js/no-command-injection"), [1]);
+        }
+    }
+
+    #[test]
+    fn rust_string_formatting_does_not_exempt_other_writers() {
+        let source = r#"fn render(file: File) {
+    let mut out = String::new();
+    writeln!(out, "{}", value).expect("write");
+    write!(&mut out, "done").unwrap();
+    let mut out = file;
+    writeln!(out, "{}", value).unwrap();
+    parse(value).expect("value");
+}
+fn save(mut out: File) {
+    write!(out, "done").expect("write");
+}"#;
+        assert_eq!(lines("lib.rs", source, "rs/no-unwrap-in-lib"), [6, 7, 10]);
+    }
+
+    #[test]
+    fn proven_rust_unwraps_keep_invalid_regexes_and_shadowed_writers() {
+        let source = r##"fn render(items: Vec<File>, input: &str) {
+    let mut out = String::with_capacity(100);
+    for item in items {
+        if ready() { writeln!(out, "{}", item).unwrap(); }
+        let mut out = item;
+        write!(out, "done").expect("write");
+    }
+    if let Some(mut out) = open() { write!(out, "done").unwrap(); }
+    Regex::new(r#"^x\d+$"#).expect("valid");
+    regex::Regex::new("[a-z]").unwrap();
+    Regex::new(r"[invalid").expect("invalid");
+    Regex::new(input).unwrap();
+    Regex::new(r"x").unwrap().captures(input).unwrap();
+}"##;
+        assert_eq!(
+            lines("lib.rs", source, "rs/no-unwrap-in-lib"),
+            [6, 8, 11, 12, 13]
+        );
+    }
+
+    #[test]
+    fn rust_review_notes_keep_locations_and_independent_risks() {
+        let source = r#"fn check(input: &str, ptr: *const u8) {
+    // SAFETY: the caller keeps the pointer valid.
+    let byte = unsafe { *ptr };
+    // unrelated
+    let other = unsafe { *ptr };
+    // SAFETY:
+    unsafe { work(); }
+    let fixed = "input.txt";
+    File::open(Path::new(fixed));
+    let mut path = "ok";
+    path = input;
+    File::open(Path::new(path));
+    let saved = Data { path: PathBuf::from(input) };
+    // SAFETY: both types have the same size.
+    let bits = unsafe { std::mem::transmute(1.0f32) };
+}
+fn wrap(input: &str) -> PathBuf {
+    PathBuf::from(input)
+}"#;
+        let findings = scan("lib.rs", source);
+        let severity = |rule: &str, line: u64| {
+            findings
+                .iter()
+                .find(|f| f["rule_id"] == rule && f["line"] == line)
+                .and_then(|f| f["severity"].as_str())
+        };
+        assert_eq!(severity("rs/unsafe-block", 3), Some("low"));
+        assert_eq!(severity("rs/unsafe-block", 5), Some("medium"));
+        assert_eq!(severity("rs/unsafe-block", 7), Some("medium"));
+        assert_eq!(severity("rs/no-path-traversal", 9), None);
+        assert_eq!(severity("rs/no-path-traversal", 12), Some("medium"));
+        assert_eq!(severity("rs/no-path-traversal", 13), Some("low"));
+        assert_eq!(severity("rs/no-path-traversal", 18), Some("low"));
+        assert_eq!(severity("rs/unsafe-block", 15), Some("low"));
+        assert_eq!(severity("rs/transmute-usage", 15), Some("high"));
+    }
+
+    #[test]
+    fn python_path_proofs_require_a_dominating_local_binding() {
+        let source = r#"from pathlib import Path
+def local():
+    root = Path.cwd() / "data"
+    name = "report"
+    with open(root / f"{name}.txt") as f: pass
+    open(root / "summary.txt")
+    open("prefix" + ".txt")
+    open(f"constant")
+    open("one" "two")
+def other(root):
+    open(root / "data")
+    open(f"{root}/data")
+    open(RF"{root}/data")
+def changed(user):
+    p = "initial"
+    if user: p = user
+    open(p)
+    p = "fixed"
+    p += user
+    open(p)
+    q = Path.cwd() / user
+    open(q)
+    open("file-" + user)
+"#;
+        assert_eq!(
+            lines("paths.py", source, "py/no-path-traversal"),
+            [11, 12, 13, 17, 20, 22, 23]
+        );
+    }
+
+    #[test]
+    fn eval_must_receive_a_string_to_execute_it() {
+        let source = r#"eval();
+eval(false);
+eval(null);
+eval([user]);
+eval({code: user});
+eval(/thing/);
+eval((true));
+eval(input);
+eval(...values);
+eval("run(" + input + ")");
+eval(/* comment */ input);"#;
+        assert_eq!(lines("eval.js", source, "js/no-eval"), [8, 9, 10, 11]);
+    }
+
+    #[test]
+    fn rust_path_inspection_is_not_io() {
+        let source = r#"fn check(input: &str) {
+    let name = std::path::Path::new(input).file_name();
+    let ext = PathBuf::from(input).extension();
+    if Path::new(input).is_absolute() { return; }
+    let exists = Path::new(input).exists();
+    let path = PathBuf::from(input).join("data");
+    let file = File::open(Path::new(input));
+}"#;
+        assert_eq!(lines("lib.rs", source, "rs/no-path-traversal"), [5, 6, 7]);
+    }
+
+    #[test]
+    fn haskell_partial_functions_only_in_code() {
+        let source = r#"module Example where
+-- read the last entry
+label = "error: \"undefined\""
+{- head
+   tail -}
+first xs = head xs -- tail xs
+message xs = "error" ++ last xs
+oops = error "undefined"
+"#;
+        assert_eq!(
+            lines(
+                "Example.hs",
+                source,
+                "semgrep/cardano-haskell/partial-function"
+            ),
+            [6, 7, 8]
+        );
+    }
+}
+
 // ─── Python ─────────────────────────────────────────────────────────────────
 
 mod python {
@@ -2339,7 +2575,13 @@ mod rust_lang {
     #[test]
     fn test_vulnerable_rust_finds_all_rules() {
         let output = foxguard_cmd_isolated()
-            .args(["tests/fixtures/vulnerable.rs", "-f", "json"])
+            .args([
+                "tests/fixtures/vulnerable.rs",
+                "-f",
+                "json",
+                "--profile",
+                "strict",
+            ])
             .output()
             .expect("failed to execute foxguard");
 
@@ -6872,9 +7114,9 @@ fn production_only_and_taint_only_views_filter_findings() {
             .unwrap();
         scan_json_findings_from_slice(&out.stdout)
     };
-    let all = run(&[]);
-    let prod = run(&["--production-only"]);
-    let taint = run(&["--taint-only"]);
+    let all = run(&["--profile", "strict"]);
+    let prod = run(&["--profile", "strict", "--production-only"]);
+    let taint = run(&["--profile", "strict", "--taint-only"]);
     assert!(prod.len() < all.len());
     assert!(prod
         .iter()

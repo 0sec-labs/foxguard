@@ -1,4 +1,4 @@
-use crate::cli::{ScanArgs, SecretsArgs, SeverityFilter};
+use crate::cli::{ScanArgs, ScanProfile, SecretsArgs, SeverityFilter};
 use crate::pr_policy::PrSecurityPolicyInput;
 use crate::rules::common::SecretScanThresholds;
 pub use crate::test_code::{
@@ -30,6 +30,7 @@ pub struct FoxguardConfig {
 
 #[derive(Debug, Clone, Default)]
 pub struct ScanConfig {
+    pub profile: Option<ScanProfile>,
     pub rules: Option<String>,
     pub no_builtins: bool,
     pub severity: Option<SeverityFilter>,
@@ -78,7 +79,7 @@ pub struct ScanConfig {
     pub suppressions: Vec<SuppressionPattern>,
     /// What to do with findings in test sources (`src/test/`, `tests/`,
     /// `*Test.java`, `*_test.go`, ...). See [`TestCodePolicy`].
-    pub test_code: TestCodePolicy,
+    pub test_code: Option<TestCodePolicy>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -158,6 +159,7 @@ struct RawFoxguardConfig {
 
 #[derive(Debug, Deserialize, Default)]
 struct RawScanConfig {
+    profile: Option<ScanProfile>,
     rules: Option<String>,
     no_builtins: Option<bool>,
     severity: Option<SeverityFilter>,
@@ -194,7 +196,7 @@ struct RawScanConfig {
     #[serde(default)]
     suppressions: Vec<RawSuppressionPattern>,
     #[serde(default)]
-    test_code: TestCodePolicy,
+    test_code: Option<TestCodePolicy>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -291,6 +293,7 @@ pub fn apply_scan_defaults(scan: &mut ScanArgs, config: Option<&FoxguardConfig>)
     };
 
     let sca_only = scan.sca && scan.no_builtins && !scan.pq_mode;
+    scan.profile = scan.profile.or(config.scan.profile);
     if scan.rules.is_none() && !sca_only {
         scan.rules = config.scan.rules.clone();
     }
@@ -473,6 +476,7 @@ impl FoxguardConfig {
         Ok(Self {
             project_root: allowed_root.to_path_buf(),
             scan: ScanConfig {
+                profile: raw.scan.profile,
                 rules: scan_rules,
                 no_builtins: raw.scan.no_builtins.unwrap_or(false),
                 severity: raw.scan.severity,

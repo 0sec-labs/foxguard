@@ -19,6 +19,7 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::path::PathBuf;
@@ -137,6 +138,8 @@ const TAINT_DISPATCH: &[(TaintEngine, TaintRunner)] = &[
 /// Result of a scan with metadata.
 pub struct ScanResult {
     pub findings: Vec<Finding>,
+    /// Identity of the exact bytes analyzed, for grouping mirrored eval sites.
+    pub(crate) eval_digests: HashMap<String, [u8; 32]>,
     pub files_scanned: usize,
     pub stats: ScanStats,
     pub duration: std::time::Duration,
@@ -345,6 +348,7 @@ enum ScanSkipReason {
 struct FileScanOutcome {
     findings: Vec<Finding>,
     stats: ScanStats,
+    eval_digest: Option<[u8; 32]>,
 }
 
 impl FileScanOutcome {
@@ -353,6 +357,7 @@ impl FileScanOutcome {
         stats.record_skipped(reason);
         Self {
             findings: Vec::new(),
+            eval_digest: None,
             stats,
         }
     }
@@ -2905,6 +2910,7 @@ fn scan_files(
                 return FileScanOutcome {
                     findings: Vec::new(),
                     stats: file_stats,
+                    eval_digest: None,
                 };
             }
 
@@ -3172,16 +3178,25 @@ fn scan_files(
                 finding.file = file_str.clone();
             }
 
+            let findings = apply_inline_ignores(file_findings, &inline_ignores);
+            let eval_digest = (*language == Language::JavaScript
+                && findings.iter().any(|f| f.rule_id == "js/no-eval"))
+            .then(|| Sha256::digest(source.as_bytes()).into());
             FileScanOutcome {
-                findings: apply_inline_ignores(file_findings, &inline_ignores),
+                findings,
                 stats: file_stats,
+                eval_digest,
             }
         })
         .collect();
 
     timing_mark("pass2 per-file analysis (parallel)", &mut phase);
     let mut results = Vec::new();
+    let mut eval_digests = HashMap::new();
     for outcome in outcomes {
+        if let (Some(digest), Some(first)) = (outcome.eval_digest, outcome.findings.first()) {
+            eval_digests.insert(first.file.clone(), digest);
+        }
         stats.extend(outcome.stats);
         results.extend(outcome.findings);
     }
@@ -3202,6 +3217,7 @@ fn scan_files(
     (
         ScanResult {
             findings: results,
+            eval_digests,
             files_scanned: stats.files_scanned,
             stats,
             duration: start.elapsed(),

@@ -54,6 +54,7 @@ Common request fields:
 | `path` | string | File or workspace path. Required for `scan-file`; optional for workspace commands. |
 | `workspace_root` | string | Optional root for resolving relative `path`, `config`, `rules`, `baseline`, and CodeQL database paths. |
 | `severity` | string | Optional minimum severity: `low`, `medium`, `high`, or `critical`. |
+| `profile` | string | `default` or `strict` for source scans and diffs. Overrides `scan.profile`. |
 | `config` | string | Optional `.foxguard.yml` path. |
 | `rules` | string | Optional external Semgrep/OpenGrep-compatible rule file or directory. |
 | `change_mode` | string | Optional `changed`, `staged`, `unstaged`, or `all-changes`. |

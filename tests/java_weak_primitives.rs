@@ -39,7 +39,7 @@ fn scan_findings_at(name: &str, relative: &str) -> Vec<serde_json::Value> {
     std::fs::create_dir_all(dest.parent().expect("parent")).expect("create dirs");
     std::fs::copy(fixture(name), &dest).expect("copy fixture");
     let output = Command::new(env!("CARGO_BIN_EXE_foxguard"))
-        .args(["--config", "/dev/null", "-f", "json"])
+        .args(["--config", "/dev/null", "-f", "json", "--profile", "strict"])
         .arg(dir.path())
         .output()
         .expect("failed to execute foxguard");

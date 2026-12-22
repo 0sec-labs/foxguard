@@ -4,10 +4,12 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use crate::impl_rule;
+use crate::rules::common::InputSource;
 use crate::rules::common::{
     get_source_line, hardcoded_secret_re, is_high_signal_secret_name, is_secret_value_long_enough,
     looks_like_secret_value, make_finding, walk_tree,
 };
+use crate::rules::local_calls::LocalCalls;
 use crate::rules::FileContext;
 use crate::{Finding, Language, Severity};
 
@@ -16,7 +18,7 @@ use crate::{Finding, Language, Severity};
 fn py_sql_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(SELECT\s+.{0,40}\s+FROM|INSERT\s+INTO|UPDATE\s+.{0,40}\s+SET|DELETE\s+FROM|DROP\s+TABLE|ALTER\s+TABLE|CREATE\s+TABLE|EXEC\s+)")
+        Regex::new(r"(?i)\b(?:(?:SELECT\s+.{0,40}\s+FROM|INSERT\s+INTO|UPDATE\s+.{0,40}\s+SET|DELETE\s+FROM|DROP\s+TABLE|ALTER\s+TABLE|CREATE\s+TABLE)\b|EXEC(?:UTE)?\s+)")
             .expect("static Python SQL regex should compile")
     })
 }
@@ -630,39 +632,396 @@ fn subprocess_shell_is_absent_or_false(arguments: tree_sitter::Node, src: &str) 
     true
 }
 
-/// Collects names of identifiers that are *only ever* assigned the result of a
-/// safe path join (`os.path.join` / `.joinpath`). Used by the path-traversal
-/// rule to treat such identifiers as sanitized.
-fn collect_safe_join_bindings(
-    root: tree_sitter::Node,
+// Resolve a simple assignment that dominates this use, not a same-named
+// variable in another function. Intervening uses may rebind or mutate it.
+fn path_initializer<'a>(
+    mut node: tree_sitter::Node<'a>,
     src: &str,
-) -> std::collections::HashSet<String> {
-    let mut safe: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut other: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    walk_tree(root, src, &mut |node, s| {
-        if node.kind() != "assignment" {
-            return;
+) -> Option<tree_sitter::Node<'a>> {
+    let name = &src[node.byte_range()];
+    while let Some(parent) = node.parent() {
+        match parent.kind() {
+            "module" | "block" => {
+                let mut prev = node.prev_named_sibling();
+                while let Some(stmt) = prev {
+                    prev = stmt.prev_named_sibling();
+                    if !src[stmt.byte_range()].contains(name) || stmt.is_extra() {
+                        continue;
+                    }
+                    let assignment = stmt.named_child(0)?;
+                    if stmt.kind() == "expression_statement"
+                        && assignment.kind() == "assignment"
+                        && assignment.child_by_field_name("left").is_some_and(|v| {
+                            v.kind() == "identifier" && &src[v.byte_range()] == name
+                        })
+                    {
+                        return assignment.child_by_field_name("right");
+                    }
+                    // Unrelated words and simple reads do not shadow a binding.
+                    let mut rebinds = false;
+                    walk_tree(stmt, src, &mut |part, _| {
+                        if part.kind() != "identifier" || &src[part.byte_range()] != name {
+                            return;
+                        }
+                        let mut target = part;
+                        while let Some(p) = target.parent() {
+                            match p.kind() {
+                                "assignment"
+                                | "augmented_assignment"
+                                | "for_statement"
+                                | "for_in_clause" => {
+                                    rebinds |= p.child_by_field_name("left") == Some(target);
+                                    break;
+                                }
+                                "as_pattern_target"
+                                | "named_expression"
+                                | "delete_statement"
+                                | "import_statement"
+                                | "import_from_statement"
+                                | "function_definition"
+                                | "class_definition"
+                                | "case_pattern" => {
+                                    rebinds = true;
+                                    break;
+                                }
+                                _ if p == stmt => break,
+                                _ => target = p,
+                            }
+                        }
+                    });
+                    if rebinds {
+                        return None;
+                    }
+                }
+            }
+            "function_definition"
+            | "lambda"
+            | "class_definition"
+            | "for_statement"
+            | "while_statement"
+            | "except_clause"
+            | "case_clause"
+            | "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression" => return None,
+            "with_statement" if node.kind() == "block" => return None,
+            "with_clause" if node.prev_named_sibling().is_some() => return None,
+            _ => {}
         }
-        let (Some(left), Some(right)) = (
-            node.child_by_field_name("left"),
-            node.child_by_field_name("right"),
-        ) else {
-            return;
+        node = parent;
+    }
+    None
+}
+
+// Only grant configuration evidence for imported module names that remain
+// unambiguous. Conservative across sibling scopes: a shadow loses precision.
+struct PythonInputs<'a> {
+    src: &'a str,
+    ctx: &'a FileContext<'a>,
+    modified: std::cell::OnceCell<std::collections::HashSet<&'a str>>,
+}
+
+impl<'a> PythonInputs<'a> {
+    fn new(src: &'a str, ctx: &'a FileContext<'a>) -> Self {
+        Self {
+            src,
+            ctx,
+            modified: Default::default(),
+        }
+    }
+
+    fn configuration_import(&self, node: tree_sitter::Node<'_>) -> bool {
+        let text = &self.src[node.byte_range()];
+        let name = text.split('.').next().unwrap_or(text);
+        let Some(aliases) = self.ctx.python_aliases else {
+            return false;
         };
-        if left.kind() != "identifier" {
-            return;
+        if !aliases.map.contains_key(name) {
+            return false;
         }
-        let name = src[left.byte_range()].to_string();
-        if is_safe_join_call(right, s) {
-            safe.insert(name);
-        } else {
-            other.insert(name);
+        let root = python_module_root(node);
+        if root.has_error() {
+            return false;
         }
-    });
+        let modified = self.modified.get_or_init(|| {
+            let mut names = std::collections::HashSet::new();
+            walk_tree(root, self.src, &mut |n, source| {
+                let target = match n.kind() {
+                    "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause" => {
+                        n.child_by_field_name("left")
+                    }
+                    "named_expression" | "function_definition" | "class_definition" => {
+                        n.child_by_field_name("name")
+                    }
+                    "parameters" | "lambda_parameters" | "as_pattern_target"
+                    | "delete_statement" | "case_pattern" => Some(n),
+                    "call" => n.child_by_field_name("function").filter(|f| {
+                        let f = &source[f.byte_range()];
+                        f.rsplit('.').next().is_some_and(|method| {
+                            matches!(
+                                method,
+                                "append"
+                                    | "insert"
+                                    | "clear"
+                                    | "extend"
+                                    | "update"
+                                    | "pop"
+                                    | "setdefault"
+                                    | "putenv"
+                                    | "__setitem__"
+                            )
+                        })
+                    }),
+                    _ => None,
+                };
+                if let Some(t) = target {
+                    for word in
+                        self.src[t.byte_range()].split(|c: char| !c.is_alphanumeric() && c != '_')
+                    {
+                        if aliases.map.contains_key(word) {
+                            names.insert(word);
+                        }
+                    }
+                }
+                if n.kind() == "attribute"
+                    && matches!(
+                        resolve_callee(&source[n.byte_range()], self.ctx).as_ref(),
+                        "sys.argv" | "os.environ"
+                    )
+                    && n.parent().is_some_and(|p| {
+                        !(matches!(p.kind(), "attribute" | "subscript")
+                            || (p.kind() == "argument_list"
+                                && p.parent()
+                                    .and_then(|call| call.child_by_field_name("function"))
+                                    .is_some_and(|f| &source[f.byte_range()] == "len")))
+                    })
+                {
+                    if let Some(obj) = n.child_by_field_name("object") {
+                        names.insert(&self.src[obj.byte_range()]);
+                    }
+                }
+            });
+            names
+        });
+        !modified.contains(name)
+    }
 
-    safe.retain(|n| !other.contains(n));
-    safe
+    fn classify(
+        &self,
+        node: tree_sitter::Node<'_>,
+        depth: usize,
+        budget: &mut usize,
+    ) -> InputSource {
+        let src = self.src;
+        let ctx = self.ctx;
+        use InputSource::*;
+        if depth >= 10 || *budget == 0 || node.has_error() {
+            return Unknown;
+        }
+        *budget -= 1;
+        let mut classify = |n| self.classify(n, depth + 1, budget);
+        match node.kind() {
+            "identifier" => path_initializer(node, src).map_or(Unknown, classify),
+            "integer" | "float" => Internal,
+            "string" | "concatenated_string" => {
+                let mut result = Internal;
+                let mut cursor = node.walk();
+                for part in node.named_children(&mut cursor) {
+                    let value = match part.kind() {
+                        "interpolation" if part.named_child_count() == 1 => part
+                            .child_by_field_name("expression")
+                            .map_or(Unknown, &mut classify),
+                        "interpolation" => Unknown,
+                        "string" => classify(part),
+                        _ => continue,
+                    };
+                    result = result.max(value);
+                }
+                result
+            }
+            "parenthesized_expression" => node.named_child(0).map_or(Unknown, classify),
+            "binary_operator" | "boolean_operator" => {
+                let left = node
+                    .child_by_field_name("left")
+                    .map_or(Unknown, &mut classify);
+                let right = node.child_by_field_name("right").map_or(Unknown, classify);
+                if node
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| matches!(&src[op.byte_range()], "+" | "/" | "or"))
+                {
+                    left.max(right)
+                } else {
+                    left.max(right).max(Unknown)
+                }
+            }
+            "attribute" => {
+                let Some(obj) = node.child_by_field_name("object") else {
+                    return Unknown;
+                };
+                if matches!(&src[obj.byte_range()], "request" | "req" | "self.request") {
+                    return Request;
+                }
+                classify(obj).max(Unknown)
+            }
+            "subscript" => {
+                let (Some(base), Some(index)) = (
+                    node.child_by_field_name("value"),
+                    node.child_by_field_name("subscript"),
+                ) else {
+                    return Unknown;
+                };
+                if node.named_child_count() == 2 {
+                    match resolve_callee(&src[base.byte_range()], ctx).as_ref() {
+                        "sys.argv"
+                            if index.kind() == "integer" && self.configuration_import(base) =>
+                        {
+                            return Cli
+                        }
+                        "os.environ"
+                            if index.kind() == "string"
+                                && classify(index) == Internal
+                                && self.configuration_import(base) =>
+                        {
+                            return Environment
+                        }
+                        _ => {}
+                    }
+                }
+                classify(base).max(classify(index)).max(Unknown)
+            }
+            "call" => {
+                let (Some(func), Some(args)) = (
+                    node.child_by_field_name("function"),
+                    node.child_by_field_name("arguments"),
+                ) else {
+                    return Unknown;
+                };
+                let callee = resolve_callee(&src[func.byte_range()], ctx);
+                let mut origin = match callee.as_ref() {
+                    "input" | "sys.stdin.read" | "sys.stdin.readline" => External,
+                    "os.getenv" | "os.environ.get"
+                        if (1..=2).contains(&args.named_child_count())
+                            && args.named_child(0).is_some_and(|key| {
+                                key.kind() == "string" && classify(key) == Internal
+                            })
+                            && self.configuration_import(func) =>
+                    {
+                        Environment
+                    }
+                    "pathlib.Path" | "os.path.join" if self.configuration_import(func) => Internal,
+                    _ => classify(func).max(Unknown),
+                };
+                let mut cursor = args.walk();
+                for arg in args.named_children(&mut cursor) {
+                    origin = origin.max(classify(arg));
+                }
+                origin
+            }
+            _ => Unknown,
+        }
+    }
+}
+
+fn read_only_open(args: tree_sitter::Node<'_>, src: &str) -> bool {
+    let mut cursor = args.walk();
+    for (i, arg) in args
+        .named_children(&mut cursor)
+        .filter(|n| !n.is_extra())
+        .enumerate()
+        .skip(1)
+    {
+        let mode = if arg.kind() == "keyword_argument" {
+            if arg
+                .child_by_field_name("name")
+                .is_none_or(|n| &src[n.byte_range()] != "mode")
+            {
+                continue;
+            }
+            let Some(value) = arg.child_by_field_name("value") else {
+                return false;
+            };
+            value
+        } else if i == 1 {
+            arg
+        } else {
+            return false;
+        };
+        if !matches!(
+            &src[mode.byte_range()],
+            "'r'" | "\"r\"" | "'rb'" | "\"rb\"" | "'rt'" | "\"rt\""
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn fixed_python_path(
+    node: tree_sitter::Node<'_>,
+    src: &str,
+    ctx: &FileContext<'_>,
+    depth: usize,
+) -> bool {
+    if depth > 12 || node.has_error() {
+        return false;
+    }
+    let fixed = |n| fixed_python_path(n, src, ctx, depth + 1);
+    match node.kind() {
+        "string" | "concatenated_string" => {
+            let mut cursor = node.walk();
+            let result = node
+                .named_children(&mut cursor)
+                .all(|part| match part.kind() {
+                    "interpolation" => {
+                        part.named_child_count() == 1
+                            && part.child_by_field_name("expression").is_some_and(fixed)
+                    }
+                    "string" => fixed(part),
+                    "string_start" | "string_content" | "string_end" | "escape_sequence" => true,
+                    _ => false,
+                });
+            result
+        }
+        "integer" | "float" => true,
+        "identifier" => path_initializer(node, src)
+            .is_some_and(|value| (depth == 0 && is_safe_join_call(value, src)) || fixed(value)),
+        "binary_operator" => {
+            node.child_by_field_name("operator")
+                .is_some_and(|op| matches!(&src[op.byte_range()], "+" | "/"))
+                && node.child_by_field_name("left").is_some_and(fixed)
+                && node.child_by_field_name("right").is_some_and(fixed)
+        }
+        "parenthesized_expression" => node.named_child(0).is_some_and(fixed),
+        "call" => {
+            let Some(function) = node.child_by_field_name("function") else {
+                return false;
+            };
+            let Some(args) = node.child_by_field_name("arguments") else {
+                return false;
+            };
+            let callee = &src[function.byte_range()];
+            let base = callee.split('.').next().unwrap_or(callee);
+            let scope = enclosing_python_scope(function);
+            if scope.child_by_field_name("parameters").is_some_and(|p| {
+                src[p.byte_range()]
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|s| s == base)
+            }) {
+                return false;
+            }
+            match resolve_callee(callee, ctx).as_ref() {
+                "pathlib.Path" => {
+                    let mut cursor = args.walk();
+                    let result = args.named_children(&mut cursor).all(fixed);
+                    result
+                }
+                "os.getcwd" | "pathlib.Path.cwd" => args.named_child_count() == 0,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 /// True when `node` is contained within an `if __name__ == "__main__":` block.
@@ -783,6 +1142,42 @@ impl_rule! {
 
 // ─── Rule 3: no-sql-injection ────────────────────────────────────────────────
 
+// Unlike SELECT ... FROM, EXEC alone is also common in shell commands.
+// Keep it as SQL evidence in the statement argument, not in bound parameters.
+fn is_python_sql(text: &str, mut expression: tree_sitter::Node<'_>, src: &str) -> bool {
+    let mut has_exec = false;
+    for matched in py_sql_re().find_iter(text) {
+        if !matched.as_str()[..4].eq_ignore_ascii_case("EXEC") {
+            return true;
+        }
+        has_exec = true;
+    }
+    if !has_exec {
+        return false;
+    }
+    while let Some(parent) = expression.parent() {
+        match parent.kind() {
+            "binary_operator" | "parenthesized_expression" | "concatenated_string" => {
+                expression = parent;
+            }
+            "argument_list" if parent.named_child(0) == Some(expression) => {
+                return parent
+                    .parent()
+                    .and_then(|call| call.child_by_field_name("function"))
+                    .and_then(|func| func.child_by_field_name("attribute"))
+                    .is_some_and(|name| {
+                        matches!(
+                            &src[name.byte_range()],
+                            "execute" | "executemany" | "executescript" | "exec_driver_sql" | "raw"
+                        )
+                    });
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 pub struct NoSqlInjection;
 
 impl_rule! {
@@ -795,16 +1190,13 @@ impl_rule! {
     fn check(_self, source, tree) {
 
         let mut findings = Vec::new();
-        let sql_pattern = py_sql_re();
 
         walk_tree(tree.root_node(), source, &mut |node, src| {
             // Detect f-strings with SQL: f"SELECT * FROM users WHERE id = {user_id}"
             if node.kind() == "string" {
-                let text = &src[node.byte_range()];
-                if (text.starts_with("f\"")
-                    || text.starts_with("f'")
-                    || text.starts_with("f\"\"\""))
-                    && sql_pattern.is_match(text)
+                let mut cursor = node.walk();
+                if node.named_children(&mut cursor).any(|c| c.kind() == "interpolation")
+                    && is_python_sql(&src[node.byte_range()], node, src)
                 {
                     findings.push(make_finding(
                         _self.id(),
@@ -824,7 +1216,7 @@ impl_rule! {
                         if let Some(left) = node.child_by_field_name("left") {
                             if left.kind() == "string" {
                                 let text = &src[left.byte_range()];
-                                if sql_pattern.is_match(text) {
+                                if is_python_sql(text, node, src) {
                                     findings.push(make_finding(
                                         _self.id(),
                                         _self.severity(),
@@ -849,7 +1241,7 @@ impl_rule! {
                                 if let Some(obj) = func.child_by_field_name("object") {
                                     if obj.kind() == "string" {
                                         let text = &src[obj.byte_range()];
-                                        if sql_pattern.is_match(text) {
+                                        if is_python_sql(text, node, src) {
                                             findings.push(make_finding(
                                                 _self.id(),
                                                 _self.severity(),
@@ -874,7 +1266,7 @@ impl_rule! {
                         if let Some(left) = node.child_by_field_name("left") {
                             if left.kind() == "string" {
                                 let text = &src[left.byte_range()];
-                                if sql_pattern.is_match(text) {
+                                if is_python_sql(text, node, src) {
                                     findings.push(make_finding(
                                         _self.id(),
                                         _self.severity(),
@@ -1021,11 +1413,8 @@ impl_rule! {
     fn check_with_context(_self, source, tree, ctx) {
 
         let mut findings = Vec::new();
-
-        // Identifiers proven constant, and identifiers assigned from a safe
-        // path join (os.path.join / .joinpath), are treated as sanitized.
-        let const_names = collect_constant_bindings(tree.root_node(), source);
-        let safe_join_names = collect_safe_join_bindings(tree.root_node(), source);
+        let mut calls = None;
+        let inputs = PythonInputs::new(source, ctx);
 
         walk_tree(tree.root_node(), source, &mut |node, src| {
             if node.kind() == "call" {
@@ -1036,22 +1425,10 @@ impl_rule! {
                     if sink_fns.contains(&resolved.as_ref()) {
                         if let Some(args) = node.child_by_field_name("arguments") {
                             if let Some(first_arg) = args.named_child(0) {
-                                // Flag if path uses concatenation or f-string
-                                let is_dynamic = match first_arg.kind() {
-                                    "binary_operator" | "concatenated_string" => true,
-                                    "identifier" => {
-                                        let name = &src[first_arg.byte_range()];
-                                        !const_names.contains(name)
-                                            && !safe_join_names.contains(name)
-                                    }
-                                    "string" => {
-                                        let text = &src[first_arg.byte_range()];
-                                        text.starts_with("f\"") || text.starts_with("f'")
-                                    }
-                                    _ => false,
-                                };
-                                if is_dynamic {
-                                    findings.push(make_finding(
+                                let candidate = matches!(first_arg.kind(), "binary_operator"
+                                    | "concatenated_string" | "identifier" | "string");
+                                if candidate && !fixed_python_path(first_arg, src, ctx, 0) {
+                                    let mut finding = make_finding(
                                         _self.id(),
                                         _self.severity(),
                                         _self.cwe(),
@@ -1061,7 +1438,20 @@ impl_rule! {
                                         ),
                                         node,
                                         src,
-                                    ));
+                                    );
+                                    let origin = if calls.get_or_insert_with(|| LocalCalls::new(tree.root_node(), source))
+                                        .fixed(first_arg, |n| path_initializer(n, src)) {
+                                        finding.tags.push("fixed-helper".into());
+                                        InputSource::Internal
+                                    } else {
+                                        inputs.classify(first_arg, 0, &mut 128)
+                                    };
+                                    origin.annotate(&mut finding);
+                                    if matches!(origin, InputSource::Environment | InputSource::Cli)
+                                        && resolved == "open" && read_only_open(args, src) {
+                                        finding.tags.push("configured-read".into());
+                                    }
+                                    findings.push(finding);
                                 }
                             }
                         }
@@ -1088,6 +1478,8 @@ impl_rule! {
     fn check_with_context(_self, source, tree, ctx) {
 
         let mut findings = Vec::new();
+        let mut calls = None;
+        let inputs = PythonInputs::new(source, ctx);
         let request_fns = [
             "requests.get",
             "requests.post",
@@ -1148,7 +1540,7 @@ impl_rule! {
             };
 
             if is_dynamic {
-                findings.push(make_finding(
+                let mut finding = make_finding(
                     _self.id(),
                     _self.severity(),
                     _self.cwe(),
@@ -1158,7 +1550,16 @@ impl_rule! {
                     ),
                     node,
                     src,
-                ));
+                );
+                let origin = if calls.get_or_insert_with(|| LocalCalls::new(tree.root_node(), source))
+                    .fixed(url_arg, |n| path_initializer(n, src)) {
+                    finding.tags.push("fixed-helper".into());
+                    InputSource::Internal
+                } else {
+                    inputs.classify(url_arg, 0, &mut 128)
+                };
+                origin.annotate(&mut finding);
+                findings.push(finding);
             }
         });
 

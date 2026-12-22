@@ -15,7 +15,7 @@
 
 use crate::impl_rule;
 use crate::rules::bash_taint;
-use crate::rules::common::{confidence_for_hops, get_source_line};
+use crate::rules::common::{confidence_for_hops, get_source_line, InputSource};
 use crate::{Finding, Language, Severity};
 
 // ─── Per-rule metadata ───────────────────────────────────────────────────────
@@ -132,13 +132,7 @@ pub fn run_bash_taint_batched(
         if !enabled_rule_ids.contains(rule_id) {
             continue;
         }
-        let Some(meta) = bash_taint_meta(rule_id) else {
-            continue;
-        };
-        let raw = bash_taint::analyze_tree(tree.root_node(), source, &spec, None);
-        for finding in raw {
-            findings.push(map_bash_taint_finding(&meta, source, finding));
-        }
+        append_bash_findings(&mut findings, rule_id, source, tree, &spec);
     }
     findings
 }
@@ -151,13 +145,61 @@ fn run_bash_taint_single(
     tree: &tree_sitter::Tree,
     spec: &bash_taint::TaintSpec,
 ) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    append_bash_findings(&mut findings, rule_id, source, tree, spec);
+    findings
+}
+
+fn append_bash_findings(
+    findings: &mut Vec<Finding>,
+    rule_id: &str,
+    source: &str,
+    tree: &tree_sitter::Tree,
+    spec: &bash_taint::TaintSpec,
+) {
     let Some(meta) = bash_taint_meta(rule_id) else {
-        return Vec::new();
+        return;
     };
-    let raw = bash_taint::analyze_tree(tree.root_node(), source, spec, None);
-    raw.into_iter()
-        .map(|finding| map_bash_taint_finding(&meta, source, finding))
-        .collect()
+    let mut review_tags = std::collections::HashMap::new();
+    let raw =
+        bash_taint::analyze_with_calls(tree.root_node(), source, spec, Some(&mut review_tags));
+    findings.extend(raw.into_iter().map(|finding| {
+        let tag = review_tags.get(&finding.sink_start_byte);
+        let mut finding = map_bash_taint_finding(&meta, source, finding);
+        if matches!(rule_id, "bash/taint-path-traversal" | "bash/taint-ssrf") {
+            let origin = if tag == Some(&"fixed-helper") {
+                InputSource::Internal
+            } else if finding.source_description.as_deref() == Some(bash_taint::PARAM_SOURCE) {
+                // Inside a function, $1 belongs to its caller, not the script CLI.
+                let root = tree.root_node();
+                let mut scope = finding
+                    .sink_start_byte
+                    .zip(finding.sink_end_byte)
+                    .and_then(|(start, end)| root.descendant_for_byte_range(start, end));
+                while let Some(n) = scope {
+                    if n.kind() == "function_definition" || n == root {
+                        break;
+                    }
+                    scope = n.parent();
+                }
+                if scope == Some(root)
+                    && source.starts_with("#!")
+                    && finding.source_line == Some(root.start_position().row + 1)
+                {
+                    InputSource::Cli
+                } else {
+                    InputSource::Unknown
+                }
+            } else {
+                InputSource::External
+            };
+            origin.annotate(&mut finding);
+        }
+        if let Some(tag) = tag {
+            finding.tags.push((*tag).into());
+        }
+        finding
+    }));
 }
 
 // ─── Rule: bash/taint-command-injection ─────────────────────────────────────

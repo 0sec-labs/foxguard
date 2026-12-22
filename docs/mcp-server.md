@@ -67,6 +67,9 @@ Older clients can parse `content[0].text` as JSON. Newer clients should prefer
 | `explain_finding` | Normalize one finding for agent reasoning, including dataflow fields. | `finding` |
 | `suggest_suppression` | Return inline and config suppression snippets. | `rule_id` |
 
+Source scans, diffs and SARIF accept `profile: "default"` or `profile: "strict"`
+to override `scan.profile`. Strict includes test and review-only findings.
+
 Common scan inputs include `config`, `severity`, `min_confidence`,
 `max_file_size`, `exclude`, `rules`, `baseline`, `changed`, `staged`,
 `unstaged`, `all_changes`, and `explain`. `scan_secrets` also accepts

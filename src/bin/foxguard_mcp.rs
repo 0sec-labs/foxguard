@@ -204,6 +204,11 @@ fn scan_input_schema<const N: usize>(required: [&str; N], path_description: &str
                 "type": "string",
                 "description": "Optional foxguard config path"
             },
+            "profile": {
+                "type": "string",
+                "enum": ["default", "strict"],
+                "description": "Reporting profile for source scans and diffs; does not limit PQC audits"
+            },
             "severity": {
                 "type": "string",
                 "enum": ["low", "medium", "high", "critical"],
@@ -452,6 +457,7 @@ fn tool_result(output: Value) -> Value {
 
 fn scan_args(arguments: &Value, pq_mode: bool) -> Result<ScanArgs, String> {
     Ok(ScanArgs {
+        profile: optional_profile(arguments)?,
         views: Default::default(),
         path: required_string(arguments, "path")?,
         config: optional_string(arguments, "config")?,
@@ -503,6 +509,7 @@ fn secrets_args(arguments: &Value) -> Result<SecretsArgs, String> {
 
 fn diff_args(arguments: &Value) -> Result<DiffArgs, String> {
     Ok(DiffArgs {
+        profile: optional_profile(arguments)?,
         views: Default::default(),
         target: required_string(arguments, "target")?,
         path: required_string(arguments, "path")?,
@@ -789,6 +796,10 @@ fn optional_f32(value: &Value, key: &str) -> Result<Option<f32>, String> {
             Ok(Some(raw as f32))
         }
     }
+}
+
+fn optional_profile(value: &Value) -> Result<Option<foxguard::cli::ScanProfile>, String> {
+    serde::Deserialize::deserialize(&value["profile"]).map_err(|e| format!("Invalid profile: {e}"))
 }
 
 fn optional_severity(value: &Value, key: &str) -> Result<Option<SeverityFilter>, String> {

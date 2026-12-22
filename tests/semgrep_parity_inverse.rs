@@ -49,7 +49,7 @@ fn foxguard_cmd() -> Command {
     // `.foxguard.yml` near CARGO_MANIFEST_DIR (the repo's own baseline
     // suppresses many findings under `tests/fixtures/` for self-scan
     // hygiene). Matches the pattern in `tests/realistic_fixtures.rs`.
-    cmd.args(["--config", "/dev/null"]);
+    cmd.args(["--config", "/dev/null", "--profile", "strict"]);
     cmd
 }
 
