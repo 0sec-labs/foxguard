@@ -8,10 +8,8 @@ use std::path::{Path, PathBuf};
 
 /// Handling of findings in test sources, `scan.test_code` in the config.
 ///
-/// Test code is not deployed, and test fixtures hold fake credentials,
-/// throwaway keys and fixed paths on purpose, so by default its findings are
-/// reported at `low` and tagged `test-code`: still visible, but no longer
-/// counted with production `high` and `critical` findings.
+/// Without an explicit policy, test findings are tagged and lowered before
+/// profile selection. Strict keeps them; default omits implicit test findings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TestCodePolicy {
@@ -36,7 +34,7 @@ pub fn apply_test_code_policy(
     config: Option<&FoxguardConfig>,
     scan_root: &Path,
 ) {
-    let policy = config.map_or(TestCodePolicy::default(), |c| c.scan.test_code);
+    let policy = config.and_then(|c| c.scan.test_code).unwrap_or_default();
     if policy == TestCodePolicy::Keep {
         return;
     }

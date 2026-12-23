@@ -44,9 +44,10 @@
 //!   name equals `canonical`; a variable assigned from such a command (e.g.
 //!   `safe=$(realpath "$x")`) is treated as clean.
 
-use crate::rules::common::AliasTable;
+use crate::rules::common::{walk_tree, AliasTable};
 use crate::rules::taint_engine::{node_text, taint_finding_for_node, TaintState};
 pub use crate::rules::taint_engine::{NodeMatcher, TaintFinding, TaintSpec};
+use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 mod guards;
@@ -62,6 +63,17 @@ pub fn analyze_tree(
     source: &str,
     spec: &TaintSpec,
     _aliases: Option<&AliasTable>,
+) -> Vec<TaintFinding> {
+    analyze_with_calls(root, source, spec, None)
+}
+
+// Recheck local call evidence separately so strict and external rules keep
+// the original flows, including those with hypothetical indirect callers.
+pub(super) fn analyze_with_calls(
+    root: Node<'_>,
+    source: &str,
+    spec: &TaintSpec,
+    mut review_tags: Option<&mut HashMap<usize, &'static str>>,
 ) -> Vec<TaintFinding> {
     let mut findings = Vec::new();
 
@@ -80,10 +92,47 @@ pub fn analyze_tree(
     );
 
     // Scope 2..n: each function body, analyzed independently.
+    let mut fixed_args = None;
+    let paths = path_sinks_only(spec);
+    let urls = !spec.sinks.is_empty() && spec.sinks.iter().all(|m| {
+        matches!(m, NodeMatcher::Call { canonical, .. } if matches!(canonical.as_str(), "curl" | "wget"))
+    });
     collect_function_defs(root, &mut |func| {
         if let Some(body) = func.child_by_field_name("body") {
             let mut state = TaintState::default();
             seed_parameter_sources(func, spec, &mut state);
+            let calls = fixed_args.get_or_insert_with(|| {
+                if source.starts_with("#!")
+                    && !root.has_error()
+                    && (paths || (urls && review_tags.is_some()))
+                {
+                    literal_call_arguments(root, source)
+                } else {
+                    HelperCalls::default()
+                }
+            });
+            let fixed = func
+                .child_by_field_name("name")
+                .and_then(|n| calls.arguments.get(node_text(n, source)))
+                .copied()
+                .unwrap_or_default();
+            let strict = if paths && !calls.configured_dispatch {
+                fixed.prefix
+            } else {
+                0
+            };
+            let clear_fixed = |state: &mut TaintState, mask: u16| {
+                for (i, param) in ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+                    .iter()
+                    .enumerate()
+                {
+                    if mask & (1 << i) != 0 {
+                        state.clear(param);
+                    }
+                }
+            };
+            clear_fixed(&mut state, strict);
+            let start = findings.len();
             let mut resolved = ResolvedPaths::default();
             walk_scope(
                 body,
@@ -94,10 +143,211 @@ pub fn analyze_tree(
                 &mut findings,
                 false,
             );
+            if fixed.positions != strict && findings.len() > start {
+                if let Some(review) = review_tags.as_deref_mut() {
+                    // Re-evaluate just this helper: a second tainted operand,
+                    // shift, read, or reassignment must still win.
+                    let mut direct = Vec::new();
+                    let mut state = TaintState::default();
+                    seed_parameter_sources(func, spec, &mut state);
+                    clear_fixed(&mut state, fixed.positions);
+                    walk_scope(
+                        body,
+                        source,
+                        spec,
+                        &mut state,
+                        &mut ResolvedPaths::default(),
+                        &mut direct,
+                        false,
+                    );
+                    for hit in &findings[start..] {
+                        if !direct
+                            .iter()
+                            .any(|other| other.sink_start_byte == hit.sink_start_byte)
+                        {
+                            review.insert(
+                                hit.sink_start_byte,
+                                if calls.configured_dispatch {
+                                    "indirect-helper"
+                                } else {
+                                    "fixed-helper"
+                                },
+                            );
+                        }
+                    }
+                }
+            }
         }
     });
 
     findings
+}
+
+#[derive(Clone, Copy, Default)]
+struct FixedArguments {
+    // Bit i denotes argument i+1. Keep the original path-only literal prefix
+    // separate from the additional positional evidence used by default.
+    prefix: u16,
+    positions: u16,
+}
+
+#[derive(Default)]
+struct HelperCalls<'a> {
+    arguments: HashMap<&'a str, FixedArguments>,
+    configured_dispatch: bool,
+}
+
+// Only a literal EXIT cleanup, not a trap that could invoke a helper.
+fn cleanup_trap(command: Node<'_>, source: &str) -> bool {
+    let mut cursor = command.walk();
+    let mut args = command.children_by_field_name("argument", &mut cursor);
+    let Some(body) = args.next().filter(|n| n.kind() == "raw_string") else {
+        return false;
+    };
+    let text = node_text(body, source);
+    let Some(var) = text
+        .strip_prefix(r#"'rm -rf "$"#)
+        .and_then(|s| s.strip_suffix(r#""'"#))
+    else {
+        return false;
+    };
+    !var.is_empty()
+        && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && args
+            .next()
+            .is_some_and(|signal| node_text(signal, source) == "EXIT")
+        && args.next().is_none()
+}
+
+// One quoted scalar preserves subsequent positions. Unquoted expansions,
+// globs and "$@" can shift later words, so stop at the first uncertain width.
+fn fixed_arguments(command: Node<'_>, source: &str) -> FixedArguments {
+    let mut fixed = FixedArguments::default();
+    let mut cursor = command.walk();
+    for (i, arg) in command
+        .children_by_field_name("argument", &mut cursor)
+        .take(9)
+        .enumerate()
+    {
+        let text = node_text(arg, source);
+        let word = match arg.kind() {
+            "word" | "number" => text,
+            "string" | "raw_string" if text.len() >= 2 => &text[1..text.len() - 1],
+            _ => break,
+        };
+        if !word.is_empty()
+            && word
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b))
+        {
+            fixed.positions |= 1 << i;
+            if !word.contains(':') && fixed.prefix == (1 << i) - 1 {
+                fixed.prefix |= 1 << i;
+            }
+        } else {
+            let scalar = arg.kind() == "string"
+                && word.strip_prefix('$').is_some_and(|v| {
+                    !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                });
+            if arg.kind() != "raw_string" && !scalar {
+                break;
+            }
+        }
+    }
+    fixed
+}
+
+fn literal_call_arguments<'a>(root: Node<'_>, source: &'a str) -> HelperCalls<'a> {
+    let mut calls = HelperCalls::default();
+    let mut tools = HashMap::new();
+    let mut defaults = HashSet::new();
+    let mut indirect = false;
+    walk_tree(root, source, &mut |node, _| {
+        if indirect {
+            return;
+        }
+        if node.kind() == "variable_assignment" {
+            if let Some(var) = node.child_by_field_name("name") {
+                let key = node_text(var, source);
+                tools.remove(key);
+                if node.parent() == Some(root) {
+                    if let Some(value) = node.child_by_field_name("value") {
+                        if let Some(tool) = configured_tool(node_text(value, source)) {
+                            tools.insert(key, tool);
+                        }
+                    }
+                }
+            }
+        }
+        if node.kind() == "declaration_command" {
+            let text = node_text(node, source);
+            if text.starts_with("export ") && text.contains("-f") {
+                indirect = true;
+            }
+        }
+        if node.kind() != "command" {
+            return;
+        }
+        let Some(name) = node.child_by_field_name("name") else {
+            return;
+        };
+        let name = node_text(name, source);
+        if name == "trap" && cleanup_trap(node, source) {
+            return;
+        }
+        if let Some(&tool) = name
+            .strip_prefix(r#""$"#)
+            .and_then(|n| n.strip_suffix('"'))
+            .and_then(|n| tools.get(n))
+        {
+            defaults.insert(tool);
+            calls.configured_dispatch = true;
+            return;
+        }
+        if matches!(name, "eval" | "source" | "." | "alias" | "trap")
+            || name.contains(['$', '`', '"', '\'', '\\'])
+        {
+            indirect = true;
+            return;
+        }
+        let fixed = fixed_arguments(node, source);
+        calls
+            .arguments
+            .entry(name)
+            .and_modify(|existing| {
+                existing.prefix &= fixed.prefix;
+                existing.positions &= fixed.positions;
+            })
+            .or_insert(fixed);
+    });
+    if indirect {
+        calls.arguments.clear();
+    } else {
+        calls.arguments.retain(|name, _| !defaults.contains(name));
+    }
+    calls
+}
+
+// Recognize a configured executable, never positional input, command
+// substitution or an arbitrary variable selected by the script's caller.
+fn configured_tool(text: &str) -> Option<&str> {
+    let inner = text.strip_prefix(r#""${"#)?.strip_suffix(r#"}""#)?;
+    let (var, fallback) = inner.split_once(":-")?;
+    if !var.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        || !var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    let name = fallback.rsplit('/').next()?;
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        || fallback.contains(['`', ';', '\n', ' ', '(', ')'])
+    {
+        return None;
+    }
+    Some(name)
 }
 
 /// Seed a scope's taint state from `ParamName` sources.
@@ -129,6 +379,8 @@ pub fn bash_taint_rule_specs() -> Vec<(&'static str, TaintSpec)> {
     ]
 }
 
+pub(super) const PARAM_SOURCE: &str = "shell parameter ($1, $@, $REPLY, …)";
+
 /// Shared sources for Bash taint rules.
 ///
 /// Two source shapes the engine actually fires on:
@@ -148,7 +400,7 @@ pub fn bash_taint_sources() -> Vec<NodeMatcher> {
         .iter()
         .map(|s| s.to_string())
         .collect(),
-        description: "shell parameter ($1, $@, $REPLY, …)".into(),
+        description: PARAM_SOURCE.into(),
     }];
     // Stdin reader builtin: `read VAR` taints VAR.
     sources.push(NodeMatcher::Call {
@@ -211,21 +463,29 @@ fn command_injection_spec() -> TaintSpec {
 /// like the command-injection sinks — the engine scans the command's word
 /// arguments for a tainted expansion (`cat "$f"`, `rm "$1"`).
 pub fn bash_taint_path_sinks() -> Vec<NodeMatcher> {
-    [
-        ("cat", "cat <tainted path>"),
-        ("head", "head <tainted path>"),
-        ("tail", "tail <tainted path>"),
-        ("rm", "rm <tainted path>"),
-        ("cp", "cp <tainted path>"),
-        ("mv", "mv <tainted path>"),
-        ("tee", "tee <tainted path>"),
-    ]
-    .iter()
-    .map(|(cmd, desc)| NodeMatcher::Call {
-        canonical: (*cmd).into(),
-        description: (*desc).into(),
+    PATH_SINKS
+        .iter()
+        .map(|(cmd, desc)| NodeMatcher::Call {
+            canonical: (*cmd).into(),
+            description: (*desc).into(),
+        })
+        .collect()
+}
+
+const PATH_SINKS: &[(&str, &str)] = &[
+    ("cat", "cat <tainted path>"),
+    ("head", "head <tainted path>"),
+    ("tail", "tail <tainted path>"),
+    ("rm", "rm <tainted path>"),
+    ("cp", "cp <tainted path>"),
+    ("mv", "mv <tainted path>"),
+    ("tee", "tee <tainted path>"),
+];
+
+fn path_sinks_only(spec: &TaintSpec) -> bool {
+    !spec.sinks.is_empty() && spec.sinks.iter().all(|m| {
+        matches!(m, NodeMatcher::Call { canonical, .. } if PATH_SINKS.iter().any(|(name, _)| canonical == name))
     })
-    .collect()
 }
 
 fn path_traversal_spec() -> TaintSpec {
@@ -495,10 +755,25 @@ fn handle_command(
         return;
     };
 
-    // Scan arguments for a tainted expansion.
+    // A quoted scalar consumed by the leading count option is not a path.
+    // Unquoted expansions and "$@" may supply additional operands.
     let mut cursor = node.walk();
-    for (i, child) in node.children(&mut cursor).enumerate() {
-        if node.field_name_for_child(i as u32) != Some("argument") {
+    let mut count_option = false;
+    for (i, child) in node
+        .children_by_field_name("argument", &mut cursor)
+        .enumerate()
+    {
+        if i == 0 && matches!(name.as_str(), "head" | "tail") && path_sinks_only(spec) {
+            count_option = matches!(
+                node_text(child, source),
+                "-n" | "-c" | "--lines" | "--bytes"
+            );
+        }
+        if i == 1
+            && count_option
+            && child.kind() == "string"
+            && guarded_variable_name(child).is_some_and(|v| node_text(v, source) != "@")
+        {
             continue;
         }
         if let Some((src_desc, src_line)) = expansion_taint(child, source, state) {
@@ -603,7 +878,10 @@ fn expansion_taint(node: Node<'_>, source: &str, state: &TaintState) -> Option<(
                 return Some((info.description.clone(), info.line));
             }
         }
-        return None;
+        // A fixed $1 does not fix the value substituted by ${1:+$2}.
+        if node.named_child_count() <= 1 {
+            return None;
+        }
     }
     // Strings / concatenations / substitutions may carry nested expansions.
     let mut cursor = node.walk();

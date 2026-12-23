@@ -2437,6 +2437,9 @@ fn build_scanner_args(checkout: &Path, changed_files_list: Option<&Path>) -> Vec
         args.push("--exclude".into());
         args.push(OsString::from(*glob));
     }
+    // The app evaluates PR policy itself, outside the scanner process.
+    args.push("--profile".into());
+    args.push("strict".into());
     args.push("--format".into());
     args.push("json".into());
     args

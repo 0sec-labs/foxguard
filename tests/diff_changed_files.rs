@@ -95,6 +95,46 @@ fn all_text(output: &Output) -> String {
 }
 
 #[test]
+fn diff_honors_profile_and_command_line_precedence() {
+    let repo = setup();
+    fs::write(
+        repo.path().join("lib.rs"),
+        "fn read(p: *const u8) -> u8 { unsafe { *p } }\n",
+    )
+    .unwrap();
+    git(repo.path(), &["add", "lib.rs"]);
+    let default = diff(repo.path(), &["--staged"], None);
+    assert_eq!(default.status.code(), Some(0), "{}", all_text(&default));
+    assert!(new_files(&default).is_empty());
+    fs::write(
+        repo.path().join("profile.yml"),
+        "scan:\n  profile: strict\n",
+    )
+    .unwrap();
+    let strict = diff(repo.path(), &["--staged", "--config", "profile.yml"], None);
+    assert_eq!(strict.status.code(), Some(1), "{}", all_text(&strict));
+    assert_eq!(new_files(&strict), ["lib.rs"]);
+    let overridden = diff(
+        repo.path(),
+        &[
+            "--staged",
+            "--config",
+            "profile.yml",
+            "--profile",
+            "default",
+        ],
+        None,
+    );
+    assert_eq!(
+        overridden.status.code(),
+        Some(0),
+        "{}",
+        all_text(&overridden)
+    );
+    assert!(new_files(&overridden).is_empty());
+}
+
+#[test]
 fn list_from_file_reports_only_new_findings_in_listed_files() {
     let repo = setup();
     fs::write(repo.path().join("list.txt"), "a.js\nb.js\n").unwrap();

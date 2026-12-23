@@ -94,6 +94,74 @@ fetch(`${ORIGIN}\\${suffix}`);"#;
 }
 
 #[test]
+fn origin_proof_survives_const_aliases_but_not_authority_changes() {
+    let source = r#"const ORIGIN = "https://provider.example";
+const endpoint = `${ORIGIN}/v1/${id}`;
+const alias = endpoint;
+fetch(alias);
+fetch(ORIGIN + "/v1/" + id);
+fetch("https://provider.example/api/" + id);
+fetch(`/api/${id}`);
+const path = "/api/" + id;
+fetch(path);
+fetch(ORIGIN + suffix);
+fetch(`/${host}/v1`);
+fetch(`//${host}/v1`);
+fetch("/" + host);
+fetch(`/\\${host}`);
+function nested(endpoint) { fetch(endpoint); }
+const dynamic = `https://${host}/v1`;
+fetch(dynamic);
+let mutable = endpoint;
+fetch(mutable);
+fetch(`${ORIGIN}` + suffix);"#;
+    for filename in ["urls.js", "urls.ts"] {
+        assert_eq!(
+            ssrf_lines(source, filename),
+            vec![10, 11, 12, 13, 14, 15, 17, 19, 20]
+        );
+    }
+}
+
+#[test]
+fn url_objects_require_fixed_origins_and_no_escape_or_mutation() {
+    let source = r#"const base = "https://example.test";
+const url = new URL("/fixed", base);
+fetch(url.toString());
+const target = new URL(`${base}/v1/${item}`);
+fetch(target.href);
+const other = new URL(base);
+other.host = host;
+fetch(other);
+const escaped = new URL(base);
+const alias = escaped;
+alias.href = input;
+fetch(escaped);
+fetch(new URL(input, base));
+fetch(new URL("//example.test", origin));
+fetch(new URL("/ok", base));
+const dynamic = new URL("/path", origin);
+fetch(dynamic);"#;
+    for filename in ["url.js", "url.ts"] {
+        assert_eq!(ssrf_lines(source, filename), vec![8, 12, 13, 14, 17]);
+        assert_eq!(
+            ssrf_lines(
+                "function make(URL) { const dest = new URL('https://example.test'); fetch(dest); }",
+                filename
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            ssrf_lines(
+                "URL=make; const endpoint = new URL('https://example.test'); fetch(endpoint);",
+                filename
+            ),
+            vec![1]
+        );
+    }
+}
+
+#[test]
 fn typed_parameters_and_loop_bindings_shadow_outer_constants() {
     let source = r#"const ORIGIN = "https://provider.example";
 function typed(ORIGIN: string) { fetch(`${ORIGIN}/path`); }

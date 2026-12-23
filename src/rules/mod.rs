@@ -31,6 +31,7 @@ pub mod javascript_precision;
 pub mod javascript_taint;
 pub mod kotlin;
 pub mod kotlin_taint;
+mod local_calls;
 pub mod manifest;
 pub mod php;
 pub mod php_taint;

@@ -163,6 +163,32 @@ fn is_generated_math_piece(
     }
 }
 
+/// The built-in eval returns non-strings unchanged. Do not extend this to
+/// identifiers, spread arguments or calls that could produce a string.
+pub(crate) fn eval_cannot_execute(args: tree_sitter::Node) -> bool {
+    let mut cursor = args.walk();
+    let Some(mut arg) = args.named_children(&mut cursor).find(|n| !n.is_extra()) else {
+        return !args.has_error();
+    };
+    while arg.kind() == "parenthesized_expression" {
+        let Some(inner) = arg.named_child(0) else {
+            return false;
+        };
+        arg = inner;
+    }
+    matches!(
+        arg.kind(),
+        "true"
+            | "false"
+            | "null"
+            | "object"
+            | "array"
+            | "regex"
+            | "function_expression"
+            | "arrow_function"
+    )
+}
+
 /// True when `eval(arg)` evaluates a locally constructed arithmetic expression
 /// composed solely of `Math.*` numbers and elements from local literal arrays
 /// (e.g., server-generated math CAPTCHAs), with zero external/user input.

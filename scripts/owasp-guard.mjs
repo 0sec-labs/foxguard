@@ -214,7 +214,8 @@ export const limits = () => JSON.parse(readFileSync(join(here, "owasp-guard.json
 export function scanOwasp(bin) {
   const folder = join(owaspDir(), "src/main/java");
   const cwd = mkdtempSync(join(tmpdir(), "owasp-guard-"));
-  const p = spawnSync(bin, ["--format", "sarif", folder], { cwd, encoding: "utf8", maxBuffer: 1 << 30 });
+  // The guard measures all detectors, including hygiene/java-weak-random, not the default review report.
+  const p = spawnSync(bin, ["--profile", "strict", "--format", "sarif", folder], { cwd, encoding: "utf8", maxBuffer: 1 << 30 });
   if (!p.stdout) throw new Error(`foxguard produced no SARIF (exit ${p.status}): ${String(p.stderr).slice(-300)}`);
   const findings = relativeTo(fromSarif(JSON.parse(p.stdout)), folder);
   const cases = owaspCases();
