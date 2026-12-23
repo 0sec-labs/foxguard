@@ -36,7 +36,7 @@ fn main() {
         Some(Command::Sca(args)) => run_sca(&args),
         Some(Command::SemgrepReadiness(args)) => run_semgrep_readiness(&args),
         Some(Command::Graph(args)) => run_graph(&args),
-        Some(Command::Fir { path }) => run_fir(&path),
+        Some(Command::Fir { path, check, prove }) => run_fir(&path, check, prove),
         Some(Command::Lsp) => foxguard::lsp::run_stdio(),
         Some(Command::Internal(args)) => run_internal(&args),
         None => run_scan(&cli.scan),
@@ -45,10 +45,10 @@ fn main() {
     std::process::exit(exit_code);
 }
 
-fn run_fir(path: &str) -> i32 {
+fn run_fir(path: &str, check: bool, prove: bool) -> i32 {
     use std::io::{self, Read, Write};
 
-    fn export(path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    fn export(path: &str, check: bool, prove: bool) -> Result<bool, Box<dyn std::error::Error>> {
         const MAX_BYTES: u64 = 1024 * 1024;
         let input: Box<dyn Read> = if path == "-" {
             Box::new(io::stdin().lock())
@@ -62,14 +62,25 @@ fn run_fir(path: &str) -> i32 {
         }
         let module = foxguard::fir::lower_c(&source)?;
         let mut out = io::BufWriter::new(io::stdout().lock());
-        serde_json::to_writer(&mut out, &module)?;
+        let findings = if prove {
+            let report = foxguard::fir::proof_obligations(&module)?;
+            serde_json::to_writer(&mut out, &report)?;
+            report.counts.violated != 0 || report.counts.unknown != 0
+        } else if check {
+            let report = foxguard::fir::check_ownership(&module)?;
+            serde_json::to_writer(&mut out, &report)?;
+            !report.diagnostics.is_empty()
+        } else {
+            serde_json::to_writer(&mut out, &module)?;
+            false
+        };
         out.write_all(b"\n")?;
         out.flush()?;
-        Ok(())
+        Ok(findings)
     }
 
-    match export(path) {
-        Ok(()) => 0,
+    match export(path, check, prove) {
+        Ok(findings) => i32::from(findings),
         Err(err) => {
             eprintln!("{path}:{err}");
             2

@@ -885,6 +885,12 @@ pub enum Command {
     Fir {
         /// C source file, or - for stdin
         path: String,
+        /// Report ownership and borrow diagnostics instead of exporting IR (exit 1 on findings)
+        #[arg(long)]
+        check: bool,
+        /// Emit memory-safety obligations as JSON (exit 1 if any are violated or unknown)
+        #[arg(long, conflicts_with = "check")]
+        prove: bool,
     },
     /// Run a Language Server Protocol server on stdin/stdout for editor diagnostics and quick fixes
     Lsp,

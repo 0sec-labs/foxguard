@@ -3,11 +3,16 @@
 //! This is a representation of operations, not a safety verdict.
 
 mod c;
+mod ownership;
 pub use c::lower_c;
+pub use ownership::proof::{
+    proof_obligations, Object, Obligation, Predicate, ProofCounts, ProofReport, ProofStatus, Term,
+};
+pub use ownership::{check_ownership, OwnershipCode, OwnershipDiagnostic, OwnershipReport};
 
 use serde::Serialize;
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +67,7 @@ pub struct ValueId(pub usize);
 pub enum Type {
     Int,
     IntPtr,
+    IntArray { length: u32 },
     Void,
 }
 
@@ -101,10 +107,25 @@ pub struct Instruction {
 #[derive(Debug, Serialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum Action {
-    Live { local: LocalId },
-    Dead { local: LocalId },
-    Eval { ty: Type, expr: Expr },
-    Store { place: Place, value: ValueId },
+    Live {
+        local: LocalId,
+    },
+    Dead {
+        local: LocalId,
+    },
+    Eval {
+        ty: Type,
+        expr: Expr,
+    },
+    Store {
+        place: Place,
+        value: ValueId,
+    },
+    /// Omitted elements of a C initializer list are zero-initialized.
+    InitArray {
+        local: LocalId,
+        values: Vec<ValueId>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -121,6 +142,27 @@ pub enum Expr {
         value: i32,
     },
     Null,
+    /// Byte sizes are block-local values. Pointer offsets count ints.
+    Allocate {
+        bytes: ValueId,
+        zeroed: bool,
+    },
+    Reallocate {
+        pointer: ValueId,
+        bytes: ValueId,
+    },
+    Offset {
+        base: ValueId,
+        index: ValueId,
+        subtract: bool,
+    },
+    Distance {
+        left: ValueId,
+        right: ValueId,
+    },
+    Free {
+        pointer: ValueId,
+    },
     Read {
         place: Place,
     },

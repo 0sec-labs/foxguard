@@ -232,7 +232,7 @@ fn cli_output_is_deterministic_and_errors_are_atomic() {
         String::from_utf8_lossy(&output.stderr)
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["schemaVersion"], 1);
+    assert_eq!(report["schemaVersion"], foxguard::fir::SCHEMA_VERSION);
     assert_eq!(
         report["functions"][0]["blocks"][0]["terminator"]["kind"],
         "branch"

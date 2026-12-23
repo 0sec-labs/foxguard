@@ -102,6 +102,13 @@ pub fn lower_c(source: &str) -> Result<Module<'_>> {
     let mut functions = Vec::new();
     let mut names = HashMap::new();
     for node in children(root) {
+        // The standard allocation API is intrinsic; never resolve or read
+        // arbitrary includes, even when the input comes from a file.
+        if node.kind() == "preproc_include"
+            && &source[field(node, "path")?.byte_range()] == "<stdlib.h>"
+        {
+            continue;
+        }
         if node.kind() != "function_definition" {
             return Err(unsupported(node));
         }
@@ -148,7 +155,12 @@ pub fn lower_c(source: &str) -> Result<Module<'_>> {
                 break;
             }
             let (ty, name) = declarator(p, source)?;
-            b.bind(name, ty)?;
+            if ty == Type::Int && name.kind() == "array_declarator" {
+                let (id, _) = array_parts(name, source)?;
+                b.bind(id, Type::IntPtr)?;
+            } else {
+                b.bind(name, ty)?;
+            }
         }
         b.function.parameter_count = b.active.len();
         let body = field(node, "body")?;
@@ -207,6 +219,31 @@ fn declarator<'t>(n: Node<'t>, src: &str) -> Result<(Type, Node<'t>)> {
         decl = only_child(decl)?;
     }
     Ok((ty, decl))
+}
+
+fn array_parts<'t>(decl: Node<'t>, src: &str) -> Result<(Node<'t>, Option<u32>)> {
+    let id = field(decl, "declarator")?;
+    let size = decl.child_by_field_name("size");
+    if id.kind() != "identifier"
+        || children(decl).any(|c| c != id && Some(c) != size)
+        || decl
+            .children(&mut decl.walk())
+            .any(|c| c.kind() == "static")
+    {
+        return Err(unsupported(decl));
+    }
+    let length = size
+        .map(|n| {
+            let text = &src[n.byte_range()];
+            if n.kind() == "number_literal" && !text.starts_with('0') {
+                if let Ok(len @ 1..=536870911) = text.parse::<u32>() {
+                    return Ok(len);
+                }
+            }
+            Err(error(n, "expected a positive fixed int array length"))
+        })
+        .transpose()?;
+    Ok((id, length))
 }
 
 /// A block is reserved before its successors are known. Finishing consumes
@@ -344,9 +381,31 @@ impl Builder<'_, '_> {
                     return Err(unsupported(n));
                 }
                 let (ty, name) = declarator(n, self.source)?;
+                let rhs = field(n, "declarator")?.child_by_field_name("value");
+                if ty == Type::Int && name.kind() == "array_declarator" {
+                    let (id, length) = array_parts(name, self.source)?;
+                    let count = rhs.map_or(0, |init| children(init).count() as u32);
+                    let length = length.unwrap_or(count);
+                    if length == 0
+                        || count > length
+                        || rhs.is_some_and(|init| init.kind() != "initializer_list")
+                    {
+                        return Err(error(name, "invalid int array length or initializer"));
+                    }
+                    let local = self.bind(id, Type::IntArray { length })?;
+                    block.emit(id, Action::Live { local });
+                    if let Some(init) = rhs {
+                        let mut values = Vec::with_capacity(count as usize);
+                        for item in children(init) {
+                            values.push(self.operand(item, Type::Int, &mut block)?);
+                        }
+                        block.emit(init, Action::InitArray { local, values });
+                    }
+                    return Ok(Some(block));
+                }
                 let local = self.bind(name, ty)?;
                 block.emit(name, Action::Live { local });
-                if let Some(rhs) = field(n, "declarator")?.child_by_field_name("value") {
+                if let Some(rhs) = rhs {
                     let value = self.rhs(rhs, ty, &mut block)?;
                     block.emit(
                         n,

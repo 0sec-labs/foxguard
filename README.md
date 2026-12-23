@@ -146,7 +146,7 @@ API is `foxguard::fir::lower_c(source)`. Ordinary scans do not run FIR.
 printf 'int read_or(int *p, int fallback) { if (p) return *p; return fallback; }\n' | foxguard fir -
 ```
 
-Schema version 1 uses zero-based indices into `functions`, `locals` and
+FIR schema version 3 uses zero-based indices into `functions`, `locals` and
 `blocks`. Block zero is entry. Parameters occupy the first `parameterCount`
 locals and are live on entry. `live` and `dead` delimit automatic storage,
 not ownership or initialization. A value ID is the index of an earlier
@@ -160,13 +160,152 @@ integers, arithmetic and comparisons, address-of and dereference, assignment,
 standalone `++`/`--`, `if`/`else`, short-circuit conditions, `while`, `break`,
 `continue` and `return`. Direct calls to the current or an earlier definition
 can stand alone or supply a local, initializer or return value. Nested side
-effects, globals, preprocessing, qualifiers, aggregates and casts are not
-modeled. Syntax, binding, type or unsupported-input errors exit 2 with a
+effects, globals, general preprocessing, qualifiers, structs and casts are
+not modeled. Syntax, binding, type or unsupported-input errors exit 2 with a
 diagnostic on stderr instead of exporting a partial module.
 
-A successful export is **not a safety proof**. FIR records operations even
-when execution might read uninitialized storage, dereference an invalid
-pointer or overflow an integer. It neither checks borrowing nor emits code.
+### Ownership and borrowing
+
+Run `foxguard fir --check example.c` or call
+`foxguard::fir::check_ownership(&module)` on the result of `lower_c`.
+Plain `fir` still exports the graph without checking it.
+
+```sh
+printf 'int f(void) { int x = 1; int *p = &x; x = 2; return *p; }\n' | foxguard fir --check -
+```
+
+Here `x = 2` conflicts with the live borrow through `p`. Moving the write
+before `&x` or writing through `*p` avoids that conflict. Each automatic
+object owns its storage. Copying an `int *` creates an alias, not a move.
+Read-only uses can share storage; a pending write needs exclusive access.
+Loans end at last use or reassignment, including across branches and loops.
+Direct calls propagate pointer reads, writes and returned aliases.
+
+The JSON report includes `functionsChecked` and `diagnostics` with a code,
+function, message, primary span and optional related location. Codes include
+`uninitializedRead`, `expiredBorrow`, `escapingBorrow`, `borrowConflict` and
+`nullDereference`. Exit status is 0 for no diagnostics, 1 for findings, or
+2 for input, lowering or analysis errors, including exhausted analysis budgets.
+
+This is a stricter policy than C, **not a safety proof**. Incoming pointer
+parameters represent separate caller slots; known calls check for overlapping
+arguments. Unknown callers are not checked. The analysis follows explicit
+nulls and simple null guards, not arbitrary path correlations. Joins can
+overestimate aliasing. Integer overflow is not checked.
+
+### Heap ownership
+
+```sh
+printf 'int *make(void) { return calloc(1, sizeof(int)); }\nvoid run(void) { int *p = make(); free(p); }\n' | foxguard fir --check -
+```
+
+`malloc`, `calloc` and `realloc` accept computed byte sizes, including
+`n * sizeof *p`. In schema 3, `bytes` is the **value ID** of the byte
+count, not the count itself. FIR models four-byte `int` elements. The
+allocation must hold at least one element and fit a 32-bit unsigned byte
+count. `#include <stdlib.h>` is recognized without opening the header.
+
+Use a temporary for `realloc`: on failure the old allocation still needs
+cleanup; on success all old aliases are invalid, even if the address did
+not change. Only the retained prefix keeps its initialization state.
+
+```c
+int *q = realloc(p, n * sizeof *p);
+if (!q) { free(p); return 0; }
+p = q;
+```
+
+A successful allocation must be freed or returned. Returning it transfers
+that responsibility to the caller; copying its address does not create a
+second allocation. `free` releases the object through any alias, including
+in a helper. `free(NULL)` and `free(0)` have no effect. Check for allocation
+failure before dereferencing. Unlike `calloc`, `malloc` leaves the `int`
+uninitialized.
+
+`--check` reports `heapLeak`, `invalidFree`, `doubleFree` and `useAfterFree`.
+The checker distinguishes allocation and call sites, not an unbounded sequence
+of objects at one site. A live allocation carried across a repeated allocation
+at the same site can produce a possible leak. Recursive helpers are not
+assumed to release their arguments on every path.
+
+### Array and pointer bounds
+
+One-dimensional `int` arrays support fixed lengths, initializer lists
+(including inferred lengths and zero-filled tails), and decay to pointers.
+`p[i]`, `&p[i]`, `p + i`, `i + p`, `p - i`, pointer differences, standalone
+increments and `+=`/`-=` use element offsets. One-past pointers can be
+formed, but not dereferenced or freed. Only the allocation base can be
+passed to `free` or `realloc`.
+
+`--check` reports `outOfBounds`, `invalidPointerDifference` and `invalidSize`.
+Variable-length stack arrays, multidimensional arrays and casts remain
+unsupported.
+
+### Symbolic reasoning
+
+`foxguard fir --check` uses integer ranges and comparisons on both branches
+of a condition. For example, after `if (i < 0 || i >= n) return 0;`, the
+checker knows `0 <= i < n`. It can discard contradictory branches before
+checking lifetimes, initialization and bounds. Numeric assignments and
+writes through aliases invalidate earlier facts about the modified local.
+
+`outOfBounds` means the inferred index is outside a candidate object's
+bounds. `possibleOutOfBounds` means a bounded range straddles the limit.
+An unconstrained index alone does not trigger a finding. For example:
+
+```c
+void fill(void) {
+    int a[4];
+    int i = 0;
+    while (i <= 4) { a[i] = i; i++; }
+}
+```
+
+Here the body admits indices 0 through 4; use `i < 4`. The checker widens
+growing ranges on loop back edges rather than unrolling each iteration.
+For consecutive writes followed by a unit increment it can infer that
+the elements before the counter are initialized. A skipped write or early
+exit can prevent that conclusion.
+
+This is bounded static analysis, not a proof. Joins can lose correlations,
+and unknown arithmetic, non-unit strides and complex loops can lose precision.
+
+### Memory-safety obligations
+
+`foxguard fir --prove file.c` (or `foxguard fir --prove -` for stdin)
+emits a versioned JSON report. The Rust API is
+`foxguard::fir::proof_obligations(&module)`. Use `--prove` instead of
+`--check` when unresolved conditions should fail a gate.
+
+```sh
+printf 'int f(int i) { int a[4] = {0}; if (i < 0 || i >= 4) return 0; return a[i]; }\n' | foxguard fir --prove -
+```
+
+For this access, forming the pointer requires `0 <= i <= 4`; reading it
+requires `0 <= i < 4`. The guard narrows `i` to `[0, 3]`. Without the guard,
+the bounds are `unknown` even if `--check` emits no finding.
+
+Each `obligations` entry identifies a reachable function, block, instruction
+(`null` at a terminator), source span, typed predicate, status and reason.
+Numeric terms describe constants, affine inputs, intervals or unknown values.
+Bounds include upper limits on both differences between index and length.
+`counts` groups the results:
+
+- `proven`: the inferred facts establish this condition.
+- `violated`: the facts contradict it.
+- `unknown`: the facts do not decide it, including missing caller contracts.
+
+The report covers storage lifetime and initialization, nullability, bounds,
+pointer differences, competing borrows, allocation sizes, release, escape
+and cleanup. Object-specific goals apply to that candidate target. Cleanup
+is required on each exit **if the allocation succeeded**. A callee is also
+analyzed independently of its known callers.
+
+Exit 0 means every emitted obligation was proven, 1 means at least one
+violation or unknown, and 2 means an input or analysis error. Reports above
+100,000 obligations are rejected rather than truncated. These results are
+relative to the FIR model and inferred facts. They are not Lean certificates,
+a verification of C-to-FIR translation, or a proof of safety for all C code.
 
 ## Terminal Review
 
