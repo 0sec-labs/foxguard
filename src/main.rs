@@ -36,12 +36,45 @@ fn main() {
         Some(Command::Sca(args)) => run_sca(&args),
         Some(Command::SemgrepReadiness(args)) => run_semgrep_readiness(&args),
         Some(Command::Graph(args)) => run_graph(&args),
+        Some(Command::Fir { path }) => run_fir(&path),
         Some(Command::Lsp) => foxguard::lsp::run_stdio(),
         Some(Command::Internal(args)) => run_internal(&args),
         None => run_scan(&cli.scan),
     };
 
     std::process::exit(exit_code);
+}
+
+fn run_fir(path: &str) -> i32 {
+    use std::io::{self, Read, Write};
+
+    fn export(path: &str) -> Result<(), Box<dyn std::error::Error>> {
+        const MAX_BYTES: u64 = 1024 * 1024;
+        let input: Box<dyn Read> = if path == "-" {
+            Box::new(io::stdin().lock())
+        } else {
+            Box::new(std::fs::File::open(path)?)
+        };
+        let mut source = String::new();
+        input.take(MAX_BYTES + 1).read_to_string(&mut source)?;
+        if source.len() as u64 > MAX_BYTES {
+            return Err("FIR input exceeds 1 MiB".into());
+        }
+        let module = foxguard::fir::lower_c(&source)?;
+        let mut out = io::BufWriter::new(io::stdout().lock());
+        serde_json::to_writer(&mut out, &module)?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+        Ok(())
+    }
+
+    match export(path) {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("{path}:{err}");
+            2
+        }
+    }
 }
 
 fn run_graph(args: &GraphArgs) -> i32 {

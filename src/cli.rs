@@ -881,6 +881,11 @@ pub enum Command {
     SemgrepReadiness(SemgrepReadinessArgs),
     /// Export symbols, call edges, HTTP routes and sink calls as JSON (schema version 1)
     Graph(GraphArgs),
+    /// Lower one C translation unit to typed Foxguard IR (JSON), without running it
+    Fir {
+        /// C source file, or - for stdin
+        path: String,
+    },
     /// Run a Language Server Protocol server on stdin/stdout for editor diagnostics and quick fixes
     Lsp,
     /// Internal machine-facing helpers used by editor integrations.

@@ -8,6 +8,7 @@ pub mod config;
 pub mod deps;
 pub mod diff;
 pub mod engine;
+pub mod fir;
 pub mod fix;
 pub mod git;
 #[cfg(feature = "github-app")]

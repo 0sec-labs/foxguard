@@ -135,6 +135,39 @@ exit `2` instead of producing a successful report or overwriting a baseline.
 Intentional exclusions and unsupported, binary, or oversized files remain skips;
 inspect the skipped-file notices when checking scan coverage.
 
+## Foxguard Intermediate Representation (FIR)
+
+`foxguard fir example.c` prints a typed control-flow graph as JSON.
+Use `foxguard fir -` for standard input. The command reads one UTF-8 C
+translation unit (up to 1 MiB), without compiling or executing it. The Rust
+API is `foxguard::fir::lower_c(source)`. Ordinary scans do not run FIR.
+
+```sh
+printf 'int read_or(int *p, int fallback) { if (p) return *p; return fallback; }\n' | foxguard fir -
+```
+
+Schema version 1 uses zero-based indices into `functions`, `locals` and
+`blocks`. Block zero is entry. Parameters occupy the first `parameterCount`
+locals and are live on entry. `live` and `dead` delimit automatic storage,
+not ownership or initialization. A value ID is the index of an earlier
+`eval` instruction in the **same block**. `store` writes to a local or
+through a pointer. Each block ends in a jump, scalar branch or return.
+Spans use half-open UTF-8 byte offsets and one-based lines and byte columns.
+
+The input language is deliberately small: function definitions, signed
+32-bit `int`, `int *`, `void` returns, single local declarations, decimal
+integers, arithmetic and comparisons, address-of and dereference, assignment,
+standalone `++`/`--`, `if`/`else`, short-circuit conditions, `while`, `break`,
+`continue` and `return`. Direct calls to the current or an earlier definition
+can stand alone or supply a local, initializer or return value. Nested side
+effects, globals, preprocessing, qualifiers, aggregates and casts are not
+modeled. Syntax, binding, type or unsupported-input errors exit 2 with a
+diagnostic on stderr instead of exporting a partial module.
+
+A successful export is **not a safety proof**. FIR records operations even
+when execution might read uninitialized storage, dereference an invalid
+pointer or overflow an integer. It neither checks borrowing nor emits code.
+
 ## Terminal Review
 
 Run `foxguard tui .` and choose **Scan**, **Diff**, **Secrets**, or **PQC** with
