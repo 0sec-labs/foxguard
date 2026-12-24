@@ -149,7 +149,10 @@ pub fn check_ownership<'s>(module: &Module<'s>) -> Result<OwnershipReport<'s>, D
 
 enum Output<'a, 's> {
     Diagnostics(&'a mut Vec<OwnershipDiagnostic<'s>>),
-    Proof(&'a mut proof::ProofReport<'s>),
+    Proof(
+        &'a mut proof::ProofReport<'s>,
+        Option<&'a mut Vec<Vec<Option<proof::EntryFacts>>>>,
+    ),
 }
 
 fn analyze<'s>(module: &Module<'s>, mut output: Output<'_, 's>) -> Result<(), Diagnostic> {
@@ -167,7 +170,7 @@ fn analyze<'s>(module: &Module<'s>, mut output: Output<'_, 's>) -> Result<(), Di
                 function,
                 &summaries,
                 &mut budget,
-                matches!(output, Output::Proof(_)),
+                matches!(output, Output::Proof(..)),
             )?;
             if recursive {
                 let prev = &summaries[index];

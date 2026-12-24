@@ -96,6 +96,30 @@ fn guarded_access_has_a_machine_readable_bound_while_no_finding_is_not_a_proof()
 }
 
 #[test]
+fn distinct_relative_origins_do_not_certify_zero_distance_or_a_base_pointer() {
+    for source in [
+        "int get(int *p,int *q){int a[2]={0};return a[q-p];}int f(void){int x[2];return get(x,x+2);}",
+        "int *pick(int *p,int *q,int c){if(c)return p;return q;}int f(void){int x[2]={0};int *t=pick(x,x+2,0);return *t;}",
+    ] {
+        has(source, Unknown, |p| matches!(p,Predicate::InBounds { allow_one_past:false, .. }));
+    }
+    has(
+        "int f(int *p){int a[2]={0};return a[(p+1)-p];}",
+        Proven,
+        |p| {
+            matches!(
+                p,
+                Predicate::InBounds {
+                    offset: Term::Constant { value: 1 },
+                    allow_one_past: false,
+                    ..
+                }
+            )
+        },
+    );
+}
+
+#[test]
 fn one_past_formation_and_dereference_have_different_conditions() {
     let r = prove("int f(void){ int a[4]={0}; int *p=a+4; return *p; }");
     let bounds: Vec<_> = r

@@ -142,15 +142,45 @@ impl Facts {
         changed || before != self.cost()
     }
 
+    pub(super) fn snapshot(&self) -> proof::EntryFacts {
+        proof::EntryFacts {
+            inputs: self
+                .inputs
+                .iter()
+                .map(|(&id, r)| (id, r.lo, r.hi))
+                .collect(),
+            differences: self
+                .differences
+                .iter()
+                .map(|(&(i, j), &d)| (i, j, d))
+                .collect(),
+            excluded: self.excluded.iter().copied().collect(),
+            scalars: Vec::new(),
+            pointers: Vec::new(),
+        }
+    }
+
+    pub(super) fn input(&self, p: usize) -> Interval {
+        self.inputs.get(&p).copied().unwrap_or(Interval::TOP)
+    }
+
     pub fn range(&self, n: Num) -> Interval {
         match n {
-            Num::Param(p, a, b) => self
-                .inputs
-                .get(&p)
-                .copied()
-                .unwrap_or(Interval::TOP)
-                .arithmetic(Binary::Mul, Interval::point(a))
-                .arithmetic(Binary::Add, Interval::point(b)),
+            Num::Param(p, a, b) => {
+                // The product in a normalized affine expression need not be
+                // an FIR value. Rounding it to TOP before adding the bias can
+                // exclude even zero after cancellation. Fuse in i128 first.
+                let input = self.input(p);
+                let endpoint = |x: i64| {
+                    let y = i128::from(a) * i128::from(x) + i128::from(b);
+                    y.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+                };
+                let (l, r) = (endpoint(input.lo), endpoint(input.hi));
+                Interval {
+                    lo: l.min(r),
+                    hi: l.max(r),
+                }
+            }
             _ => n.interval().unwrap_or(Interval::TOP),
         }
     }
