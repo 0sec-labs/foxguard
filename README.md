@@ -307,6 +307,116 @@ violation or unknown, and 2 means an input or analysis error. Reports above
 relative to the FIR model and inferred facts. They are not Lean certificates,
 a verification of C-to-FIR translation, or a proof of safety for all C code.
 
+### Check arithmetic with Lean 4
+
+With a trusted `lean` on `PATH` (tested with Lean 4.37.1 and its standard
+library), add `--lean` to `--prove`. No Lake project or Mathlib is needed.
+Use a default toolchain if running via elan; Foxguard runs Lean outside
+the analyzed project.
+
+```sh
+printf 'int f(int i){int a[4]={0}; if(i<0 || i>=4)return 0; return a[i];}\n' |
+  foxguard fir --prove --lean - > report.json
+jq -er '.lean.certificate' report.json > Certificate.lean
+lean -DwarningAsError=true Certificate.lean
+```
+
+`lean.verified` maps zero-based obligation indices to `goal_N` theorems.
+A theorem checks the stated result, **including a violation**, not necessarily
+safety. For example, Lean checks that every index and length satisfying the
+reported ranges and difference constraints obey the strict read bound, or
+that every such pair violates it. Pointer formation permits one past the end.
+Lean also checks allocation byte limits. Each theorem requires a nonempty set
+of inputs, so inconsistent ranges cannot establish a result by contradiction.
+
+### Translation validation
+
+`--prove --lean` embeds the FIR v3 graph, proposed block-entry facts and
+obligations in the replayable certificate. Lean starts with unrestricted
+signed parameters and checks that every incoming edge is covered by the
+destination's facts, including loop back edges. It reconstructs operands at
+each use and checks the object, extent, offset, affine inputs and difference
+bounds before accepting an arithmetic claim. Proving `0 < 4` is not enough
+to justify `a[i]` unless the graph also justifies the claimed index.
+
+The Rust API is `let input = foxguard::fir::lean_input(&module)?;` followed
+by `foxguard::fir::verify_lean(&input)?`. Plain `--prove` does not collect
+validation tables. Certificates include the input's function and local names.
+
+Replay requires both the executable translation checks and a kernel-checked
+proof for the decoded FIR and its verdicts. Each certificate specializes
+`Kernel.validator_sound` as `verified_execution`. The theorem covers
+every successful entry with empty initial memory and call stack, every
+allocation schedule and every finite execution prefix. At a marked instruction
+with available operands, the machine's index or allocation-size check must
+agree with the verdict. A violated verdict does not prove the site reachable;
+a proven index does not guarantee a live pointer or initialized memory.
+
+The proof checks loop entry and preservation, not a fixed iteration count.
+Proof search can fail, for example on changing heap layouts across loop
+iterations or recursive calls. Failure rejects the whole certificate. This
+does not verify the C frontend, JSON decoder or completeness of the validator.
+The report counts
+unresolved goals in `lean.unknown` and other decided predicates (including
+ownership and lifetime) in `lean.unsupported`. Neither is certified.
+Exit 0 requires the usual `--prove` gate and at least one Lean check;
+no eligible goals yields exit 1 with a null certificate and version.
+Missing Lean, a rejected certificate or a 30-second timeout yields exit 2
+and no report. Plain `--prove` never runs Lean.
+
+### Executable FIR semantics in Lean
+
+`src/fir/Semantics.lean` defines a small-step machine for typed FIR v3.
+Each step executes one instruction or terminator. Frames share object storage
+but have separate locals and block-local values. A new lifetime gets a fresh
+object identity, even on a loop back edge. The machine checks signed 32-bit
+arithmetic, truncates division toward zero and uses four-byte `int` cells.
+
+To run the **last function** in the compact JSON from `foxguard fir` (with
+`foxguard` and Lean 4 on `PATH`), start at the repository root:
+
+```sh
+(
+  cd src/fir || exit 1
+  export LEAN_PATH="$(mktemp -d)"
+  for mod in Certificate Semantics Soundness Decode; do
+    lean -o "$LEAN_PATH/$mod.olean" "$mod.lean" || exit 1
+  done
+  printf 'int f(int i){int a[2]={7,9};return a[i];}\n' |
+    foxguard fir - | lean --run Run.lean 1000 1 1
+)
+```
+
+This returns `return 9`. The optional arguments are a step limit (default
+10,000), an allocation schedule (`1` succeeds, `0` fails, subsequent attempts
+default to success), then integer or `null` arguments. A result is a return,
+a fault, or `exhausted` for a still-running machine. One run is one path,
+not a safety check. The model does not execute native C, enforce the stricter
+borrow policy or treat an unreleased allocation as a runtime fault.
+
+`Soundness.lean` relates finite runs to the step relation and proves
+read-after-write and `realloc` properties. It connects the `--lean` predicates
+to the machine's actual index, load and allocation checks **assuming the
+concrete operands satisfy FIR's reported facts**.
+
+`Arithmetic.lean` and `Symbolic.lean` prove interval transfer for successful
+machine operations, both edges of integer comparisons, affine rewrites,
+difference constraints, merges and widening. `InRange.sound` composes the
+rules into a range guarantee; `derived_index` and `derived_allocation` use
+such derivations to justify the machine checks. Trapping arithmetic is not
+a successful result.
+
+`Flow.lean` proves `analyze_sound` for every finite numeric trace from
+signed inputs. It covers assignments, arbitrary clobbers, arithmetic,
+edge filtering, joins and loop widening. A concrete execution cannot be
+pruned, and its values satisfy the resulting ranges, differences and
+exclusions. `trace_index` applies this to the machine's bounds check.
+The proof is for the Lean transfers. It does not show that the Rust
+worklist, alias analysis or C frontend always produce a matching trace.
+
+Run the Lean-dependent tests, including graphs from the Rust frontend, with
+`cargo test --locked --test fir_lean --test fir_semantics -- --include-ignored`.
+
 ## Terminal Review
 
 Run `foxguard tui .` and choose **Scan**, **Diff**, **Secrets**, or **PQC** with

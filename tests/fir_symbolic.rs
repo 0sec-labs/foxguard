@@ -32,6 +32,17 @@ fn contradicted_guards_prune_dead_ownership_and_memory_effects() {
 }
 
 #[test]
+fn normalization_does_not_drop_a_feasible_branch_after_cancellation() {
+    // n = -1 evaluates to zero with no signed overflow at any FIR step.
+    for expr in ["(n*100000+100000)*100000", "(100000-n*100000)*100000"] {
+        expect(
+            &format!("int f(int n){{int x;int i={expr};if(i==0)return x;return 1;}}"),
+            &[UninitializedRead],
+        );
+    }
+}
+
+#[test]
 fn symbolic_indices_compare_to_constant_and_parameter_lengths() {
     expect(
         "int f(int i){ int a[4]={0}; if(i<0 || i>=4) return 0; return a[i]; }",

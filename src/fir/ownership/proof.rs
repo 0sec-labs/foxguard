@@ -63,6 +63,10 @@ pub enum Term {
     },
     Affine {
         parameter: LocalId,
+        #[serde(rename = "inputLower")]
+        input_lower: i64,
+        #[serde(rename = "inputUpper")]
+        input_upper: i64,
         coefficient: i64,
         bias: i64,
         lower: i64,
@@ -164,6 +168,8 @@ impl Facts {
             Num::Const(value) => Term::Constant { value },
             Num::Param(id, coefficient, bias) => Term::Affine {
                 parameter: LocalId(id),
+                input_lower: self.input(id).lo,
+                input_upper: self.input(id).hi,
                 coefficient,
                 bias,
                 lower,
@@ -178,6 +184,41 @@ impl Facts {
 /// Generate obligations from the same stabilized states as `check_ownership`.
 /// The array index identifies each obligation. No partial report on failure.
 pub fn proof_obligations<'s>(module: &Module<'s>) -> Result<ProofReport<'s>, Diagnostic> {
+    collect(module, None)
+}
+
+/// Input to translation validation. The CFG and block invariants come from
+/// the same analysis as the proposed obligations, not a second solver run.
+#[derive(Serialize)]
+pub struct LeanInput<'a, 's> {
+    pub(in crate::fir) program: &'a Module<'s>,
+    pub report: ProofReport<'s>,
+    pub(in crate::fir) entries: Vec<Vec<Option<EntryFacts>>>,
+}
+
+#[derive(Serialize)]
+pub(in crate::fir) struct EntryFacts {
+    pub inputs: Vec<(usize, i64, i64)>,
+    pub differences: Vec<(usize, usize, i64)>,
+    pub excluded: Vec<(usize, i64)>,
+    pub scalars: Vec<(usize, Term)>,
+    pub pointers: Vec<(usize, Object, Term, Term, bool)>,
+}
+
+pub fn lean_input<'a, 's>(module: &'a Module<'s>) -> Result<LeanInput<'a, 's>, Diagnostic> {
+    let mut entries = Vec::with_capacity(module.functions.len());
+    let report = collect(module, Some(&mut entries))?;
+    Ok(LeanInput {
+        program: module,
+        report,
+        entries,
+    })
+}
+
+fn collect<'s>(
+    module: &Module<'s>,
+    entries: Option<&mut Vec<Vec<Option<EntryFacts>>>>,
+) -> Result<ProofReport<'s>, Diagnostic> {
     let mut report = ProofReport {
         schema_version: 1,
         fir_schema_version: module.schema_version,
@@ -185,6 +226,6 @@ pub fn proof_obligations<'s>(module: &Module<'s>) -> Result<ProofReport<'s>, Dia
         counts: ProofCounts::default(),
         obligations: Vec::new(),
     };
-    analyze(module, Output::Proof(&mut report))?;
+    analyze(module, Output::Proof(&mut report, entries))?;
     Ok(report)
 }

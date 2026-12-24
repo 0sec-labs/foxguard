@@ -36,7 +36,12 @@ fn main() {
         Some(Command::Sca(args)) => run_sca(&args),
         Some(Command::SemgrepReadiness(args)) => run_semgrep_readiness(&args),
         Some(Command::Graph(args)) => run_graph(&args),
-        Some(Command::Fir { path, check, prove }) => run_fir(&path, check, prove),
+        Some(Command::Fir {
+            path,
+            check,
+            prove,
+            lean,
+        }) => run_fir(&path, check, prove, lean),
         Some(Command::Lsp) => foxguard::lsp::run_stdio(),
         Some(Command::Internal(args)) => run_internal(&args),
         None => run_scan(&cli.scan),
@@ -45,10 +50,15 @@ fn main() {
     std::process::exit(exit_code);
 }
 
-fn run_fir(path: &str, check: bool, prove: bool) -> i32 {
+fn run_fir(path: &str, check: bool, prove: bool, lean: bool) -> i32 {
     use std::io::{self, Read, Write};
 
-    fn export(path: &str, check: bool, prove: bool) -> Result<bool, Box<dyn std::error::Error>> {
+    fn export(
+        path: &str,
+        check: bool,
+        prove: bool,
+        lean: bool,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
         const MAX_BYTES: u64 = 1024 * 1024;
         let input: Box<dyn Read> = if path == "-" {
             Box::new(io::stdin().lock())
@@ -63,9 +73,26 @@ fn run_fir(path: &str, check: bool, prove: bool) -> i32 {
         let module = foxguard::fir::lower_c(&source)?;
         let mut out = io::BufWriter::new(io::stdout().lock());
         let findings = if prove {
-            let report = foxguard::fir::proof_obligations(&module)?;
-            serde_json::to_writer(&mut out, &report)?;
-            report.counts.violated != 0 || report.counts.unknown != 0
+            if lean {
+                #[derive(serde::Serialize)]
+                struct Verified<'s> {
+                    #[serde(flatten)]
+                    report: foxguard::fir::ProofReport<'s>,
+                    lean: foxguard::fir::LeanReport,
+                }
+                let input = foxguard::fir::lean_input(&module)?;
+                let lean = foxguard::fir::verify_lean(&input)?;
+                let report = input.report;
+                let failed = lean.verified.is_empty()
+                    || report.counts.violated != 0
+                    || report.counts.unknown != 0;
+                serde_json::to_writer(&mut out, &Verified { report, lean })?;
+                failed
+            } else {
+                let report = foxguard::fir::proof_obligations(&module)?;
+                serde_json::to_writer(&mut out, &report)?;
+                report.counts.violated != 0 || report.counts.unknown != 0
+            }
         } else if check {
             let report = foxguard::fir::check_ownership(&module)?;
             serde_json::to_writer(&mut out, &report)?;
@@ -79,7 +106,7 @@ fn run_fir(path: &str, check: bool, prove: bool) -> i32 {
         Ok(findings)
     }
 
-    match export(path, check, prove) {
+    match export(path, check, prove, lean) {
         Ok(findings) => i32::from(findings),
         Err(err) => {
             eprintln!("{path}:{err}");

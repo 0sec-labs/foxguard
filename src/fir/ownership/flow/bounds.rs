@@ -36,7 +36,30 @@ impl State {
                     exact
                 }
             }
-            Expr::Distance { left, right } => num(left).binary(Binary::Sub, num(right)),
+            Expr::Distance { left, right } => {
+                // Offsets of caller pointers are relative to their individual
+                // argument, not the underlying allocation. Two arguments may
+                // point to different elements of the very same object.
+                let origin = |v| {
+                    let targets = holder(block, v).and_then(|p| self.pointers.get(&p));
+                    let mut base = None;
+                    for &t in targets.into_iter().flatten().filter(|t| !t.is_null()) {
+                        let arg = match t {
+                            Target::Argument(i) => Some(i),
+                            _ => None,
+                        };
+                        if base.is_some_and(|prev| prev != arg) {
+                            return None;
+                        }
+                        base = Some(arg);
+                    }
+                    Some(base.flatten())
+                };
+                match (origin(left), origin(right)) {
+                    (Some(a), Some(b)) if a == b => num(left).binary(Binary::Sub, num(right)),
+                    _ => Num::Unknown,
+                }
+            }
             Expr::Offset {
                 base,
                 index,
@@ -48,11 +71,18 @@ impl State {
                     .result_offset
                     .unwrap_or_default()
                     .substitute(|i| num(args[i]));
-                if let Some(Target::Argument(i)) = unique_owner(&summary.returned) {
-                    num(args[i]).add(offset)
-                } else {
-                    offset
+                // Alternative returned aliases may have different caller
+                // offsets. Never use a relative offset as an absolute one.
+                let mut result = None;
+                for &target in &summary.returned {
+                    let value = match target {
+                        Target::Argument(i) => num(args[i]).add(offset),
+                        Target::Fresh => offset,
+                        _ => continue,
+                    };
+                    merge_num(&mut result, value);
                 }
+                result.unwrap_or(offset)
             }
             _ => Num::Unknown,
         }

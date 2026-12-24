@@ -3,10 +3,13 @@
 //! This is a representation of operations, not a safety verdict.
 
 mod c;
+mod lean;
 mod ownership;
 pub use c::lower_c;
+pub use lean::{verify_lean, LeanReport, VerifiedGoal};
 pub use ownership::proof::{
-    proof_obligations, Object, Obligation, Predicate, ProofCounts, ProofReport, ProofStatus, Term,
+    lean_input, proof_obligations, LeanInput, Object, Obligation, Predicate, ProofCounts,
+    ProofReport, ProofStatus, Term,
 };
 pub use ownership::{check_ownership, OwnershipCode, OwnershipDiagnostic, OwnershipReport};
 

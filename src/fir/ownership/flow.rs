@@ -52,6 +52,38 @@ impl State {
         state
     }
 
+    fn snapshot(&self, f: &Function<'_>) -> proof::EntryFacts {
+        let mut out = self.facts.snapshot();
+        for (&id, &n) in &self.numbers {
+            if f.locals[id].ty == Type::Int && n != Num::Unknown {
+                out.scalars.push((id, self.facts.term(n)));
+            }
+        }
+        for (&id, targets) in &self.pointers {
+            let mut live = targets.iter().copied().filter(|t| !t.is_null());
+            let owner = live.next();
+            if live.next().is_some() || targets.is_empty() {
+                continue; // no single origin to propose
+            }
+            let target = owner.unwrap_or(Target::Null);
+            let length = match target {
+                Target::Local(_) => self.regions.get(&target).map_or(Num::Const(1), |r| r.len),
+                Target::Heap(_) => self.regions[&target].len,
+                Target::Argument(_) | Target::Null => Num::Unknown,
+                _ => continue,
+            };
+            let offset = self.numbers.get(&id).copied().unwrap_or_default();
+            out.pointers.push((
+                id,
+                target.into(),
+                self.facts.term(offset),
+                self.facts.term(length),
+                targets.iter().any(|t| t.is_null()),
+            ));
+        }
+        out
+    }
+
     fn cost(&self) -> usize {
         1 + self.uninitialized.len()
             + self.untouched.len()
@@ -333,7 +365,17 @@ pub(super) fn diagnose<'s>(
     let mut pass = Pass::new(f, summaries, budget);
     match output {
         Output::Diagnostics(out) => pass.diagnostics = Some(out),
-        Output::Proof(out) => {
+        Output::Proof(out, entries) => {
+            if let Some(entries) = entries {
+                let mut blocks = Vec::with_capacity(graph.len());
+                for (block, entry) in f.blocks.iter().zip(graph) {
+                    if let Some(s) = &entry.state {
+                        pass.budget.charge(block.terminator.span, s.cost())?;
+                    }
+                    blocks.push(entry.state.as_ref().map(|s| s.snapshot(f)));
+                }
+                entries.push(blocks);
+            }
             pass.track_writes = true;
             pass.proof = Some(obligations::Emitter::new(f, out));
         }
