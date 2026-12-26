@@ -83,7 +83,7 @@ fn run_fir(path: &str, check: bool, prove: bool, lean: bool) -> i32 {
                 let input = foxguard::fir::lean_input(&module)?;
                 let lean = foxguard::fir::verify_lean(&input)?;
                 let report = input.report;
-                let failed = lean.verified.is_empty()
+                let failed = lean.certificate.is_none()
                     || report.counts.violated != 0
                     || report.counts.unknown != 0;
                 serde_json::to_writer(&mut out, &Verified { report, lean })?;

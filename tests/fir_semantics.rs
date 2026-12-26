@@ -22,7 +22,11 @@ fn check_proofs_and_execute_fir_v3() {
         "Symbolic",
         "Flow",
         "Decode",
+        "Contracts",
         "Validate",
+        "SummaryProof",
+        "MemoryProof",
+        "MemoryMarks",
         "Kernel",
         "Run",
     ] {
@@ -93,6 +97,41 @@ fn check_proofs_and_execute_fir_v3() {
     let mut missing = evidence;
     missing["entries"][0][header] = serde_json::Value::Null;
     validate(&missing, Some("feasible edge to omitted block"));
+    // Both arguments are in bounds and initialized. Swapping the claims
+    // still changes which actual cell the purported proof describes.
+    let pair = lower_c(
+        "int sum(int *p,int *q){return *p+*q;} int f(void){int a[2]={1,2};return sum(a,a+1);}",
+    )
+    .unwrap();
+    let evidence = serde_json::to_value(foxguard::fir::lean_input(&pair).unwrap()).unwrap();
+    validate(&evidence, None);
+    for (kind, reason) in [
+        ("inBounds", "operand does not justify"),
+        ("initialized", "wrong projected offset"),
+    ] {
+        let mut forged = evidence.clone();
+        let goal = forged["report"]["obligations"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|g| {
+                g["function"] == "f"
+                    && g["predicate"]["kind"] == kind
+                    && g["predicate"]["offset"]["value"] == 1
+                    && g["predicate"]["allowOnePast"] != true
+            })
+            .unwrap();
+        goal["predicate"]["offset"]["value"] = 0.into();
+        validate(&forged, Some(reason));
+    }
+    let mut forged = evidence.clone();
+    forged["summaries"][0]["params"][0]["offset"] = serde_json::json!({
+        "kind":"affine","parameter":1,"coefficient":1,"bias":0
+    });
+    validate(&forged, Some("invalid summary parameter"));
+    let mut missing = evidence;
+    missing["summaries"].as_array_mut().unwrap().pop();
+    validate(&missing, Some("incomplete summary table"));
     // A valid theorem for this precise allocation cannot back the opposite verdict.
     let alloc = lower_c("void f(void){int *p=malloc(4);free(p);}").unwrap();
     let mut changed = serde_json::to_value(foxguard::fir::lean_input(&alloc).unwrap()).unwrap();
@@ -136,14 +175,14 @@ theorem sizeProof : allocation ⟨4,4⟩ ⟨4,4294967295⟩ true := by apply cer
 open Foxguard.FIR Foxguard.FIR.Kernel
 def p : Program := #[⟨.void,0,#[],#[⟨#[.eval .int (.int 0),
     .eval .ptr (.allocate 0 false)],.ret none⟩]⟩]
-def initial : Machine := ⟨#[],⟨0,0,#[],#[]⟩,[],[]⟩
-def second : Machine := ⟨#[],⟨0,0,#[],#[some (.int 0)]⟩,[],[]⟩
-example (bad : Acceptance p [(0,0,1,.bytes true)]) : False := by
+def initial : Machine := ⟨#[],⟨0,0,#[],#[],[],none⟩,[],[]⟩
+def second : Machine := ⟨#[],⟨0,0,#[],#[some (.int 0)],[],none⟩,[],[]⟩
+example (bad : Acceptance p ⟨[(0,0,1,.bytes true)],#[]⟩) : False := by
   have entry : enter p 0 #[] #[] [] [] = .ok initial := by
     unfold p initial
     fir_enter
   have path : Reaches p initial (.running second) := .last rfl
-  have wrong := validator_sound bad entry path
+  have wrong := (validator_sound bad entry path).1.1
   change (Except.error Fault.invalidSize : Checked Nat) = .ok 0 at wrong
   contradiction
 "#,

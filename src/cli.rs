@@ -891,7 +891,7 @@ pub enum Command {
         /// Emit memory-safety obligations as JSON (exit 1 if any are violated or unknown)
         #[arg(long, conflicts_with = "check")]
         prove: bool,
-        /// Replay decided bounds and allocation claims with Lean 4 (requires --prove)
+        /// Check arithmetic, memory and callee summaries with Lean 4 (requires --prove)
         #[arg(long, requires = "prove")]
         lean: bool,
     },

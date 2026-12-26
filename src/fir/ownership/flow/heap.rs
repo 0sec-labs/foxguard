@@ -196,7 +196,7 @@ impl Pass<'_, '_> {
         if let Some(proof) = &mut self.proof {
             proof.release(state, targets, offset, span, definite);
         }
-        if !self.valid_base(offset, span) {
+        if !self.valid_base(targets, offset, span) {
             return;
         }
         for &t in targets {
@@ -210,10 +210,6 @@ impl Pass<'_, '_> {
                     "allocation from an earlier iteration may already be freed".into()
                 }),
                 Target::Argument(_) | Target::Heap(_) => {
-                    if let Target::Argument(i) = t {
-                        self.summary.params[i].may_free = true;
-                        merge_num(&mut self.summary.params[i].release_offset, offset);
-                    }
                     let r = state.resources.get_mut(&t).unwrap();
                     if r.released {
                         self.heap_error(

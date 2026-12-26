@@ -307,7 +307,7 @@ violation or unknown, and 2 means an input or analysis error. Reports above
 relative to the FIR model and inferred facts. They are not Lean certificates,
 a verification of C-to-FIR translation, or a proof of safety for all C code.
 
-### Check arithmetic with Lean 4
+### Check arithmetic, memory and callee summaries with Lean 4
 
 With a trusted `lean` on `PATH` (tested with Lean 4.37.1 and its standard
 library), add `--lean` to `--prove`. No Lake project or Mathlib is needed.
@@ -329,10 +329,26 @@ that every such pair violates it. Pointer formation permits one past the end.
 Lean also checks allocation byte limits. Each theorem requires a nonempty set
 of inputs, so inconsistent ranges cannot establish a result by contradiction.
 
+`lean.memory` lists obligation indices proved against concrete machine states.
+These checks cover non-null pointers, live storage, initialized reads,
+same-object pointer differences, competing borrows, valid `free`/`realloc`,
+return lifetimes and cleanup. A program with only memory obligations can
+produce a certificate. The arithmetic theorem indices remain in `lean.verified`.
+
+- A stale pointer can fault when loaded from a local. Lean checks the raw
+  cell before that fault, not just a later, potentially unreachable use.
+- A borrow check compares concrete object IDs and element offsets for the
+  named competitor and loan mode. It does not prove the Rust analysis found
+  all future loans. Shared reads may coincide; exclusive accesses may not.
+- Cleanup checks each successful allocation by identity, even after the last
+  pointer is overwritten. Its storage must have been retired or returned
+  by that frame. Failure creates no debt. A failed `realloc` leaves the
+  old debt in place.
+
 ### Translation validation
 
-`--prove --lean` embeds the FIR v3 graph, proposed block-entry facts and
-obligations in the replayable certificate. Lean starts with unrestricted
+`--prove --lean` embeds the FIR v3 graph, proposed block-entry facts,
+function summaries and obligations in the replayable certificate. Lean starts with unrestricted
 signed parameters and checks that every incoming edge is covered by the
 destination's facts, including loop back edges. It reconstructs operands at
 each use and checks the object, extent, offset, affine inputs and difference
@@ -348,21 +364,40 @@ proof for the decoded FIR and its verdicts. Each certificate specializes
 `Kernel.validator_sound` as `verified_execution`. The theorem covers
 every successful entry with empty initial memory and call stack, every
 allocation schedule and every finite execution prefix. At a marked instruction
-with available operands, the machine's index or allocation-size check must
-agree with the verdict. A violated verdict does not prove the site reachable;
+or exit with available operands, the arithmetic and memory checks must agree
+with their verdicts. A violated verdict does not prove the site reachable;
 a proven index does not guarantee a live pointer or initialized memory.
 
 The proof checks loop entry and preservation, not a fixed iteration count.
 Proof search can fail, for example on changing heap layouts across loop
 iterations or recursive calls. Failure rejects the whole certificate. This
 does not verify the C frontend, JSON decoder or completeness of the validator.
-The report counts
-unresolved goals in `lean.unknown` and other decided predicates (including
-ownership and lifetime) in `lean.unsupported`. Neither is certified.
+`lean.unknown` counts unresolved obligations. They are not certified, even
+if every decided caller-side check succeeds.
 Exit 0 requires the usual `--prove` gate and at least one Lean check;
 no eligible goals yields exit 1 with a null certificate and version.
 Missing Lean, a rejected certificate or a 30-second timeout yields exit 2
 and no report. Plain `--prove` never runs Lean.
+
+### Interprocedural summary soundness
+
+`lean.summaries` lists the function IDs targeted by calls. `verified_summaries`
+checks each reachable invocation in the supplied program, not all hypothetical
+external callers. The proof executes the callee rather than assuming its
+summary. It checks reads, writes and releases against the original arguments
+of every enclosing call. A guaranteed write must actually occur, even if the
+input was initialized. A consumed allocation must be retired on normal return.
+Returned aliases must have the specified object and relative offset; fresh
+results must match the declared size and initialization facts. A successful
+resize retires the old object and preserves initialization in the shared
+extent. Failure keeps the original object and its initialization guarantees.
+
+Caller obligations use the actual argument expression and relative offset.
+Two pointer arguments can produce separate bounds at one instruction. For
+example, `read(a+1,2)` with `int read(int *p,int i){return p[i];}` checks index
+3 in `a`, not 2. The callee's own bounds can still be unknown without a
+caller contract. Proof search may reject recursive calls or loop layouts it
+cannot generalize; an incomplete proof never yields a certificate.
 
 ### Executable FIR semantics in Lean
 
