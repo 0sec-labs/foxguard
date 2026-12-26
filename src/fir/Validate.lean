@@ -1,4 +1,4 @@
-import Decode
+import Contracts
 import Symbolic
 
 /-! Translation validation for FIR v3. The supplied entry states are proposed
@@ -8,13 +8,6 @@ import Symbolic
 namespace Foxguard.FIR.Validation
 open Lean (Json)
 open Symbolic
-
-inductive Number where
-  | const (x : Int)
-  | affine (param : Nat) (scale bias : Int)
-  | span (lo hi : Int)
-  | unknown
-  deriving BEq
 
 inductive Origin where
   | stack (id : Nat) | heap (site : Nat) | caller (id : Nat)
@@ -292,7 +285,50 @@ def checkSize (s : State) (bytes : Number) (goal : Option Json) : Decode Unit :=
 def havoc (s : State) : State :=
   {s with slots := s.slots.filter fun _ v => !(v matches .num _)}
 
-def instruction (f : Func) (s : State) (vs : Array Val) (a : Action) (site : Nat)
+def instantiate (s : State) (args : Array Nat) (vs : Array Val) : Number → Number
+  | .affine p a b =>
+    let v := (args[p]?.bind fun i => vs[i]?).getD .opaqueValue
+    add s (scale s v.number a) (.const b)
+  | other => other
+
+def shifted (s : State) (v : Val) (d : Number) : Val :=
+  match v with
+  | .ptr base i n nullable => .ptr base (add s i d) n nullable
+  | other => other
+
+-- Reconstruct a returned pointer only when all non-null alternatives
+-- agree on its origin. Its postcondition is proved independently in post.
+def resultValue (s : State) (vs : Array Val) (args : Array Nat) (site : Nat)
+    (c : Contract) : Val := Id.run do
+  let num := instantiate s args vs
+  let offset := num (c.resultOffset.getD .unknown)
+  let mut result := Val.null
+  let mut nullable := false
+  for src in c.returned do
+    let mut candidate := Val.null
+    match src with
+    | .argument k =>
+      candidate := shifted s ((args[k]?.bind (fun v => vs[v]?)).getD .opaqueValue) offset
+    | .fresh =>
+      let some fresh := c.region | return .opaqueValue
+      candidate := .ptr (.heap site) offset (num fresh.len) false
+    | .null => nullable := true
+    | .nullArgument k =>
+      match args[k]?.bind (fun v => vs[v]?) with
+      | some (.ptr _ _ _ false) => pure ()
+      | _ => nullable := true
+    | .invalid => return .opaqueValue
+    match candidate with
+    | .null => continue
+    | .opaqueValue | .num _ => return .opaqueValue
+    | .ptr o i n _ =>
+      if let .ptr prev j m _ := result then
+        if prev != o || i != j || n != m then return .opaqueValue
+      result := candidate
+  if let .ptr o i n _ := result then return .ptr o i n nullable
+  return result
+
+def instruction (cs : Array Contract) (f : Func) (s : State) (vs : Array Val) (a : Action) (site : Nat)
     (goal : Option Json) : Decode (State × Val) := do
   let getV := fun i => vs[i]?.getD Val.opaqueValue
   let num := fun i => (getV i).number
@@ -337,37 +373,71 @@ def instruction (f : Func) (s : State) (vs : Array Val) (a : Action) (site : Nat
       if let (.ptr a i _ _, .ptr b j _ _) := (getV l, getV r) then
         if a == b then return (s, .num (compute s .sub i j))
       return (s, .num .unknown)
-    | .call _ args =>
+    | .call fn args =>
+      let c ← item cs fn
       let mut next := s
-      for id in args do
+      for id in args, e in c.params do
+        if !e.write then continue
         match getV id with
         | .ptr (.stack slot) .. => next := {next with slots := next.slots.erase slot}
         | .opaqueValue => next := havoc next
         | _ => pure ()
-      return (next, if ty == .int then .num .unknown else .opaqueValue)
+      return (next, if ty == .ptr then resultValue s vs args site c else .num .unknown)
     | _ => return (s, if ty == .int then .num .unknown else .opaqueValue)
   | _ => return (s, .opaqueValue)
 
-abbrev Key := String × Nat × Nat
+-- A call may have several bounds at the same PC. Argument source spans
+-- distinguish them; the caller's PC alone would conflate different inputs.
+abbrev Key := String × Nat × Nat × Nat
 abbrev Goals := Std.HashMap Key Json
+abbrev MemoryFacts := Std.HashMap Key (List Json)
 
-def collect (report : Json) : Decode Goals := do
+-- The concrete observation checks the actual cell. Independently check
+-- that the reported origin and displacement designate that argument.
+def checkProjectedFacts (s : State) (v : Val) (access release : Option Number)
+    (facts : List Json) : Decode Unit := do
+  for pred in facts do
+    let kind : String ← field pred "kind"
+    let obj ← pred.getObjVal? "object"
+    let origin : String ← field obj "kind"
+    if origin == "null" then
+      require (kind == "validRelease" && (v matches .null | .ptr _ _ _ true)) "wrong null release"
+      continue
+    let .ptr base i _ _ := v | throw "unresolved call argument"
+    let target ← if origin == "expired" then pure (Origin.stack (← field obj "local")) else decodeOrigin obj
+    require (target == base) "wrong projected object"
+    if kind == "initialized" || kind == "validRelease" then
+      let some d := (if kind == "initialized" then access else release)
+        | throw "missing projected effect"
+      let offset ← decodeNumber s (← pred.getObjVal? "offset")
+      require (coversNum s (add s i d) offset) "wrong projected offset"
+
+def collect (report : Json) : Decode (Goals × MemoryFacts) := do
   let mut goals : Goals := {}
+  let mut facts : MemoryFacts := {}
   for g in (← field (α := Array Json) report "obligations") do
     let kind : String ← field (← g.getObjVal? "predicate") "kind"
     if kind == "inBounds" || kind == "allocationSize" then
-      let key : Key := (← field g "function", ← field g "block", ← field g "instruction")
-      require (!goals.contains key) "multiple candidate arithmetic claims at one instruction"
+      let key : Key := (← field g "function", ← field g "block", ← field g "instruction",
+        ← field (← g.getObjVal? "span") "startByte")
+      require (!goals.contains key) "multiple candidate arithmetic claims at one operand"
       goals := goals.insert key g
-  return goals
+    else if (← field (α := String) g "status") != "unknown" &&
+        ["initialized","live","validRelease","compatibleArguments","compatibleBorrow"].contains kind then
+      let key : Key := (← field g "function", ← field g "block", ← field g "instruction",
+        ← field (← g.getObjVal? "span") "startByte")
+      facts := facts.insert key ((← g.getObjVal? "predicate") :: facts.getD key [])
+  return (goals,facts)
 
 def validate (j : Json) : Decode Unit := do
   let program ← j.getObjVal? "program"
   let p ← decodeProgram program
+  let cs ← decodeContracts p j
   let funcs : Array Json ← field program "functions"
   let table : Array Json ← field j "entries"
   require (table.size == p.size) "incomplete invariant table"
-  let mut goals ← collect (← j.getObjVal? "report")
+  let (bounds,facts) ← collect (← j.getObjVal? "report")
+  let mut goals := bounds
   for fid in [:p.size] do
     let f ← item p fid
     let raw ← item funcs fid
@@ -389,13 +459,32 @@ def validate (j : Json) : Decode Unit := do
       let mut s := input
       let mut vs := #[]
       for pc in [:b.code.size] do
-        let key := (name,bid,pc)
+        let action ← item b.code pc
+        let span ← (← item code pc).getObjVal? "span"
+        let site : Nat ← field span "startByte"
+        if let .eval _ (.call fn args) := action then
+          let c ← item cs fn
+          let subst := instantiate s args vs
+          for k in [:args.size], id in args, e in c.params do
+            if e.offset.isNone && e.releaseOffset.isNone then continue
+            let loc ← (← item code id).getObjVal? "span"
+            let key : Key := (name,bid,pc,← field loc "startByte")
+            let v ← item vs id
+            let access := e.offset.map subst
+            let release := e.releaseOffset.map subst
+            checkProjectedFacts s v access release (facts.getD key [])
+            if c.resizeFrom == some k then
+              checkProjectedFacts s v none release (facts.getD (name,bid,pc,site) [])
+            if let some d := access then
+              let bound := goals.get? key
+              if let some g := bound then require ((← g.getObjVal? "span") == loc) "wrong argument span"
+              goals := goals.erase key
+              checkBounds s (shifted s v d) false bound
+        let key : Key := (name,bid,pc,site)
         let goal := goals.get? key
         goals := goals.erase key
-        let span ← (← item code pc).getObjVal? "span"
         if let some g := goal then require ((← g.getObjVal? "span") == span) "wrong source location"
-        let site ← field span "startByte"
-        let (next,v) ← (instruction f s vs (← item b.code pc) site goal).mapError
+        let (next,v) ← (instruction cs f s vs action site goal).mapError
           (fun msg => s!"{name} block {bid} instruction {pc}: {msg}")
         s := next
         vs := vs.push v

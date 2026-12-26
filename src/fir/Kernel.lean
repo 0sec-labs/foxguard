@@ -1,5 +1,4 @@
-import Lean
-import Validate
+import MemoryMarks
 
 /-! Proof-producing final gate. The executable validator may reject a good
     proposal, but its success is not an axiom: an accepted bundle must also
@@ -9,13 +8,16 @@ namespace Foxguard.FIR.Kernel
 inductive Verdict where
   | index (past safe : Bool)
   | bytes (safe : Bool)
+  | callIndex (p : Projection) (safe : Bool)
+  | memory (obligation : Nat) (check : MemoryCheck) (safe : Bool)
   deriving BEq, Lean.ToExpr
 
-abbrev Marks := List (Nat × Nat × Nat × Verdict)
+abbrev Points := List (Nat × Nat × Nat × Verdict)
 
-def findMark (f b pc : Nat) : Marks → Option Verdict
-  | [] => none
-  | (i,j,k,v) :: tail => if f == i && b == j && pc == k then some v else findMark f b pc tail
+structure Marks where
+  points : Points
+  contracts : Array Validation.Contract
+  deriving BEq, Lean.ToExpr
 
 -- A fault obtaining the operands (e.g. null) precedes the arithmetic check.
 -- Never consult the result of the check itself to decide whether it occurs.
@@ -51,16 +53,50 @@ def agrees (s : Machine) (a : Action) (v : Verdict) : Prop :=
   | .eval _ (.reallocate _ n), .bytes safe => agreesSize s n safe
   | _, _ => False
 
-def holds (p : Program) (ms : Marks) (s : Machine) : Prop :=
-  let f := s.frame.fn
-  let b := s.frame.block
-  let i := s.frame.values.size
-  match findMark f b i ms with
-  | none => True
-  | some v =>
-    match p[f]?.bind (fun fn => fn.blocks[b]?.bind fun block => block.code[i]?) with
+def observation (p : Program) (s : Machine) (v : Verdict) : Prop :=
+  match v with
+  | .memory _ check safe => memoryHolds s check safe
+  | .callIndex proj safe => projected s proj fun v =>
+    match v with
+    | .ptr id i => match region s.mem id with
+      | .ok r => agreesIndex (.ok (i, r.size)) false safe
+      | .error _ => True
+    | .null => True
+    | _ => False
+  | _ =>
+    match p[s.frame.fn]?.bind (fun fn => fn.blocks[s.frame.block]?.bind fun block =>
+        block.code[s.frame.values.size]?) with
     | some a => agrees s a v
     | none => False
+
+-- Multiple simultaneous checks are a conjunction, never first-match wins.
+def atPC (p : Program) (s : Machine) (f b pc : Nat) : Points → Prop
+  | [] => True
+  | (i,j,k,v) :: tail =>
+    if f == i && b == j && pc == k then observation p s v ∧ atPC p s f b pc tail
+    else atPC p s f b pc tail
+
+def holds (p : Program) (ms : Marks) (s : Machine) : Prop :=
+  atPC p s s.frame.fn s.frame.block s.frame.values.size ms.points ∧ summaryHolds p ms.contracts s
+
+theorem marked {p : Program} {ms : Points} {s : Machine} {v : Verdict}
+    (h : atPC p s s.frame.fn s.frame.block s.frame.values.size ms)
+    (member : (s.frame.fn,s.frame.block,s.frame.values.size,v) ∈ ms) :
+    observation p s v := by
+  induction ms with
+  | nil => contradiction
+  | cons m tail ih =>
+    obtain ⟨i,j,k,u⟩ := m
+    rcases List.mem_cons.mp member with eq | later
+    · cases eq
+      rw [atPC] at h
+      simp at h
+      exact h.1
+    · refine ih ?_ later
+      rw [atPC] at h
+      split at h
+      · exact h.2
+      · exact h
 
 -- Finite proof trees may stop at a cut only. Each cut needs a separate
 -- proof consuming at least one actual step, preventing circular evidence.
@@ -96,6 +132,33 @@ theorem validator_sound {p : Program} {ms : Marks} (proof : Acceptance p ms)
   | error _ => rw [h] at e; contradiction
   | ok o => rw [h] at e; cases e; rfl
 
+theorem memory_sound {p : Program} {ms : Marks} (proof : Acceptance p ms)
+    {fn : Nat} {args : Array Value} {ds : List Bool} {s t : Machine}
+    {id : Nat} {check : MemoryCheck} {safe : Bool}
+    (entry : enter p fn args #[] [] ds = .ok s) (reach : Reaches p s (.running t))
+    (member : (t.frame.fn,t.frame.block,t.frame.values.size,Verdict.memory id check safe) ∈ ms.points) :
+    memoryHolds t check safe :=
+  marked (validator_sound proof entry reach).1 member
+
+theorem summary_sound {p : Program} {ms : Marks} (proof : Acceptance p ms)
+    {fn : Nat} {args : Array Value} {ds : List Bool} {s t : Machine}
+    (entry : enter p fn args #[] [] ds = .ok s) (reach : Reaches p s (.running t)) :
+    summaryHolds p ms.contracts t :=
+  (validator_sound proof entry reach).2
+
+-- Specialize the invariant at the return edge, before the child frame is
+-- popped. A fault while loading a returned pointer is not a normal return.
+theorem invocation_post {p : Program} {ms : Marks} (proof : Acceptance p ms)
+    {fn : Nat} {args : Array Value} {ds : List Bool} {s t : Machine}
+    {a : Invocation} {c : Validation.Contract} {b : Block} {r : Option Nat} {v : Value}
+    (entry : enter p fn args #[] [] ds = .ok s) (reach : Reaches p s (.running t))
+    (inv : t.frame.invocation = some a) (contract : ms.contracts[t.frame.fn]? = some c)
+    (block : (p[t.frame.fn]?.bind fun f => f.blocks[t.frame.block]?) = some b)
+    (endPC : b.code[t.frame.values.size]? = none) (ret : b.edge = .ret r)
+    (value : (r.map t.value).getD (.ok .void) = .ok v) : post t c a v := by
+  have h := summary_sound proof entry reach
+  simpa only [summaryHolds, inv, contract, block, endPC, ret, value] using h
+
 theorem entry_bounds {p : Program} {fn : Nat} {args : Array Value} {s : Machine} {ds : List Bool}
     (h : enter p fn args #[] [] ds = .ok s) : fn < p.size := by
   apply Classical.byContradiction
@@ -118,6 +181,12 @@ theorem tick {p : Program} {ms : Marks} {cut : Machine → Prop} {s : Machine}
     (h : Advances p ms cut s) : Segment p ms cut s := .tick h.1 h.2
 
 theorem throw_eq {α : Type} (e : Fault) : (throw e : Checked α) = .error e := rfl
+-- Array.mapM builds the callee argument array by mapping List.toArray
+-- over the checked list. Keep symbolic integer arguments visible to simp.
+theorem map_ok {α β : Type} (f : α → β) (x : α) :
+    (f <$> (.ok x : Checked α)) = .ok (f x) := rfl
+theorem map_error {α β : Type} (f : α → β) (e : Fault) :
+    (f <$> (.error e : Checked α)) = .error e := rfl
 theorem push_list {α : Type} (xs : List α) (x : α) :
     xs.toArray.push x = (xs ++ [x]).toArray := by simp
 theorem set_list {α : Type} (xs : List α) (i : Nat) (x : α) :
@@ -130,7 +199,6 @@ theorem replicate_list {α : Type} (n : Nat) (x : α) :
 -- Reify the very same typed graph and table used at replay. The generated
 -- proof may use automation, but only the kernel's type checker can accept it.
 deriving instance Lean.ToExpr, BEq for Ty
-deriving instance Lean.ToExpr, BEq for Place
 deriving instance Lean.ToExpr, BEq for Unary
 deriving instance Lean.ToExpr, BEq for Binary
 deriving instance Lean.ToExpr, BEq for Expr
@@ -150,20 +218,43 @@ def subject (data : String) : Decode (Program × Marks) := do
     Validation.require (!ids.contains name) "duplicate function name"
     ids := ids.insert name i
   let report ← j.getObjVal? "report"
-  let mut ms : Marks := []
-  for g in (← field (α := Array Lean.Json) report "obligations") do
+  let sites ← allocationSites p functions
+  let cs ← Validation.decodeContracts p j
+  let mut ms : Points := []
+  let goals : Array Lean.Json ← field report "obligations"
+  for id in [:goals.size] do
+    let g ← Validation.item goals id
     let status : String ← field g "status"
     if status == "unknown" then continue
     let safe := status == "proven"
     let pred ← g.getObjVal? "predicate"
     let kind : String ← field pred "kind"
-    if kind != "inBounds" && kind != "allocationSize" then continue
+    Validation.require (safe || status == "violated") "unknown verdict"
     let name : String ← field g "function"
     let some f := ids.get? name | throw "unknown function"
-    let v ← if kind == "allocationSize" then pure (Verdict.bytes safe) else do
-      pure (Verdict.index (← field pred "allowOnePast") safe)
-    ms := (f, ← field g "block", ← field g "instruction", v) :: ms
-  return (p,ms.reverse)
+    let bid : Nat ← field g "block"
+    if kind == "inBounds" || kind == "allocationSize" then
+      let pc : Nat ← field g "instruction"
+      let b ← Validation.item (← Validation.item p f).blocks bid
+      if let .eval _ (.call callee args) := ← Validation.item b.code pc then
+        Validation.require (kind == "inBounds" && !(← field (α := Bool) pred "allowOnePast"))
+          "wrong projected bound"
+        let raw : Array Lean.Json ← field (← Validation.item functions f) "blocks"
+        let code : Array Lean.Json ← field (← Validation.item raw bid) "instructions"
+        let c ← Validation.item cs callee
+        let k ← callArgument c code args (← g.getObjVal? "span")
+        let some offset := (← Validation.item c.params k).offset | throw "missing relative offset"
+        ms := (f,bid,pc,.callIndex ⟨args,← Validation.item args k,offset⟩ safe) :: ms
+      else
+        let v ← if kind == "allocationSize" then pure (Verdict.bytes safe) else do
+          pure (Verdict.index (← field pred "allowOnePast") safe)
+        ms := (f,bid,pc,v) :: ms
+    else
+      let checks ← memoryMarks cs sites f bid (← Validation.item p f) (← Validation.item functions f)
+        g pred kind safe
+      for (pc,check) in checks do
+        ms := (f,bid,pc,.memory id check safe) :: ms
+  return (p,⟨ms.reverse,cs⟩)
 
 elab "firSubject% " data:str : term => do
   match subject data.getString with
@@ -171,9 +262,16 @@ elab "firSubject% " data:str : term => do
   | .ok pair => return Lean.toExpr (data.getString, pair)
 
 def replayChecked (data : String) (proofs : Array (Nat × Validation.Evidence))
-    (p : Program) (ms : Marks) (_proof : Acceptance p ms) : IO Unit := do
+    (memoryIds calleeIds : Array Nat) (p : Program) (ms : Marks) (_proof : Acceptance p ms) : IO Unit := do
   let .ok actual := subject data | throw (IO.userError "invalid proof subject")
   unless actual == (p,ms) do throw (IO.userError "concrete proof subject mismatch")
+  let mut checked := #[]
+  for (_,_,_,v) in ms.points do
+    if let .memory id .. := v then
+      if checked.back? != some id then checked := checked.push id
+  unless checked == memoryIds do throw (IO.userError "memory proof index mismatch")
+  let .ok targets := Validation.checkCalls p | throw (IO.userError "invalid call graph")
+  unless targets == calleeIds do throw (IO.userError "summary proof index mismatch")
   Validation.replay data proofs
 
 -- These rewrites expose one transition at a time. They do not change the
@@ -211,16 +309,21 @@ elab "fir_cell" : tactic => Lean.Elab.Tactic.liftMetaTactic fun goal => goal.wit
   return result
 
 macro "fir_reduce" : tactic => `(tactic|
-  simp [*, holds, findMark, agrees, agreesIndex, agreesSize, pointer, operands,
+  simp [*, holds, atPC, observation, agrees, agreesIndex, agreesSize, pointer, operands,
+    memoryHolds, live, rawSlot, releasable, initialized, loan, compatible, cleanup,
+    discharged, Frame.acquire, Frame.receive, Frame.wrote, projected, projectedAddress,
+    summaryHolds, observed, stackCovers, covered, anyParam, permits, represents,
+    post, obligations, resultMatches, resizeResult, preservesCells, regionFacts,
     dispatch, action, evaluate, mallocStep, terminate, jump, continues,
+    enter, replicate_list, -List.toArray_replicate, List.replicate, List.range',
     Machine.value, Machine.address, Machine.advance, Machine.finish, Ty.accepts,
     Value.integer, Value.truth, checkBytes, checkIndex, liveValue, region, load,
     store, allocate, base, retire, signed, bit, binary, unary, arithmetic, lookup,
-    get, throw_eq, push_list, set_list, bind, Except.bind, pure, Except.pure,
+    get, throw_eq, map_ok, map_error, push_list, set_list, bind, Except.bind, pure, Except.pure,
     -List.toArray_appendList, -List.toArray_singleton])
 
 macro "fir_enter" : tactic => `(tactic|
-  simp [enter, get, Ty.accepts, signed, throw_eq, replicate_list, push_list, set_list,
+  simp [enter, get, region, Ty.accepts, signed, throw_eq, replicate_list, push_list, set_list,
     -List.toArray_replicate, -List.toArray_appendList, -List.toArray_singleton,
     List.replicate, List.range', bind, Except.bind, pure, Except.pure] at *)
 
@@ -231,12 +334,22 @@ macro "fir_start " h:ident : tactic => `(tactic|
      | contradiction
      | cases ($h:ident)))
 
+-- At a return there can be several independent universally quantified
+-- cell obligations (for instance, a resize and a fresh initialized prefix).
+macro "fir_check" : tactic => `(tactic|
+  (fir_reduce <;> first
+    | omega
+    | (fir_split <;> first | rfl | omega)
+    | (repeat' apply And.intro; all_goals intros; all_goals first | assumption | omega)))
+
+-- Normalize dispatch before unifying with Segment. Otherwise each tick can
+-- carry the entire unreduced execution prefix into the next proof goal.
 macro "fir_step" : tactic => `(tactic|
   first
   | contradiction
-  | (apply tick; apply advance; · fir_reduce <;> first | omega | (fir_split <;> first | rfl | omega))
-  | (apply advance; · fir_reduce <;> first | omega | (fir_split <;> first | rfl | omega))
   | fir_reduce
+  | (apply tick; apply advance; · fir_check)
+  | (apply advance; · fir_check)
   | (fir_split <;> try simp only [decide_eq_true_eq, decide_eq_false_iff_not] at * <;> try omega)
   | fir_cell
   | omega)

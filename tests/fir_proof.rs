@@ -247,6 +247,27 @@ fn lifetimes_aliases_and_missing_caller_contracts_are_explicit() {
 }
 
 #[test]
+fn interprocedural_initialization_distinguishes_cells_and_original_reads() {
+    let report = prove(
+        "int adjacent(int *p){p[0]=1;return p[1];} int f(void){int a[2];return adjacent(a);}",
+    );
+    assert!(report.obligations.iter().any(|g| g.function == "f"
+        && matches!(
+            g.predicate,
+            Predicate::Initialized {
+                offset: Term::Unknown,
+                ..
+            }
+        )));
+    let report =
+        prove("int same(int *p){p[0]=1;return p[0];} int f(void){int a[2];return same(a);}");
+    assert!(!report
+        .obligations
+        .iter()
+        .any(|g| g.function == "f" && matches!(g.predicate, Predicate::Initialized { .. })));
+}
+
+#[test]
 fn heap_obligations_follow_releases_resizes_and_returns() {
     has("void f(int n){int *p=malloc(n);free(p);}", Unknown, |p| {
         matches!(p, Predicate::AllocationSize { .. })

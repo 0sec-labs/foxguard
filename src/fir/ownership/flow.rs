@@ -14,9 +14,9 @@ pub(super) struct State {
     // In proof mode, intersect must-never-written facts at joins too.
     untouched: BTreeSet<Target>,
     pointers: BTreeMap<usize, Targets>,
-    /// Original caller slots initialized on every path here. Reassigning a
-    /// pointer parameter does not change the identity of its caller slot.
-    written: BTreeSet<usize>,
+    /// Original caller cells initialized on every path here. A write at
+    /// p[0] cannot discharge a later read of the original contents of p[1].
+    written: BTreeSet<(usize, Num)>,
     resources: BTreeMap<Target, Resource>,
     numbers: BTreeMap<usize, Num>,
     facts: Facts,
@@ -210,8 +210,8 @@ impl State {
                 self.forget_scalar(id, false);
                 self.uninitialized.remove(&id);
             }
-            Target::Argument(p) => {
-                self.written.insert(p);
+            Target::Argument(p) if matches!(offset, Num::Const(_) | Num::Param(..)) => {
+                self.written.insert((p, offset));
             }
             _ => {}
         }
@@ -344,8 +344,11 @@ pub(super) fn solve(
         }
     }
     if let Some(writes) = pass.return_writes {
-        for i in writes {
-            pass.summary.params[i].initializes = true;
+        for (i, offset) in writes {
+            let param = &mut pass.summary.params[i];
+            if param.offset == Some(offset) {
+                param.initializes = true;
+            }
         }
     }
     for (i, param) in pass.summary.params.iter_mut().enumerate() {
@@ -400,7 +403,7 @@ struct Pass<'a, 's> {
     f: &'a Function<'s>,
     summaries: &'a [Summary],
     summary: Summary,
-    return_writes: Option<BTreeSet<usize>>,
+    return_writes: Option<BTreeSet<(usize, Num)>>,
     remaining_args: BTreeSet<usize>,
     leaks: BTreeSet<usize>,
     bounds_sites: BTreeSet<usize>,
@@ -551,7 +554,7 @@ impl<'a, 's> Pass<'a, 's> {
                     ..
                 } => {
                     let len = self.length(state, block, *bytes, i.span);
-                    self.resize(state, block, *pointer, len, i.span)?;
+                    self.resize(state, block, *pointer, Num::ZERO, len, i.span)?;
                 }
                 Action::Eval {
                     expr: Expr::Free { pointer },
@@ -577,7 +580,11 @@ impl<'a, 's> Pass<'a, 's> {
                         let region =
                             region.substitute(|p| state.number(block, args[p], self.summaries));
                         if let Some(p) = self.summaries[function.0].resize_from {
-                            self.resize(state, block, args[p], region.len, i.span)?;
+                            let delta = self.summaries[function.0].params[p]
+                                .release_offset
+                                .unwrap_or(Num::ZERO)
+                                .substitute(|i| state.number(block, args[i], self.summaries));
+                            self.resize(state, block, args[p], delta, region.len, i.span)?;
                         } else {
                             self.allocate(state, i.span, region)?;
                         }
@@ -749,7 +756,10 @@ impl<'a, 's> Pass<'a, 's> {
             Target::Heap(_) => "the heap allocation",
             Target::Argument(p) => {
                 let param = &mut self.summary.params[p];
-                param.read |= effect.read && !state.written.contains(&p);
+                param.read |= effect.read
+                    && !effect
+                        .offset
+                        .is_some_and(|at| state.written.contains(&(p, at)));
                 param.write |= effect.write;
                 if let Some(offset) = effect.offset {
                     merge_num(&mut param.offset, offset);

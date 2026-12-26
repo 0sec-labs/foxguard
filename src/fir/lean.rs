@@ -12,11 +12,14 @@ use std::time::Duration;
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LeanReport {
-    /// None when there were no decided arithmetic goals to check.
+    /// None when there were no eligible goals to check.
     pub version: Option<String>,
     pub verified: Vec<VerifiedGoal>,
+    /// Obligation indices covered by the concrete `memory_sound` theorem.
+    pub memory: Vec<usize>,
     pub unknown: usize,
-    pub unsupported: usize,
+    /// Callee function IDs whose contracts must hold on all reachable calls.
+    pub summaries: BTreeSet<usize>,
     /// Self-contained, replayable Lean source. Equal claims share one theorem.
     pub certificate: Option<String>,
 }
@@ -123,7 +126,11 @@ fn prelude() -> String {
         include_str!("Arithmetic.lean"),
         include_str!("Symbolic.lean"),
         include_str!("Decode.lean"),
+        include_str!("Contracts.lean"),
         include_str!("Validate.lean"),
+        include_str!("SummaryProof.lean"),
+        include_str!("MemoryProof.lean"),
+        include_str!("MemoryMarks.lean"),
         include_str!("Kernel.lean"),
     ] {
         for line in module.lines().skip_while(|l| l.starts_with("import ")) {
@@ -161,7 +168,7 @@ fn loop_headers(f: &super::Function<'_>) -> BTreeSet<usize> {
 }
 
 // Cutpoints are guesses, never assumptions. For stack loops generalize the
-// cell functions (including every array element), retaining only scalar ranges.
+// cell functions, retaining scalar ranges and array initialization.
 // Both the first visit and each back edge must construct the same witness.
 fn emit_acceptance(out: &mut String, input: &LeanInput<'_, '_>) {
     out.push_str(
@@ -180,10 +187,15 @@ def accepted : Acceptance checkedSubject.1 checkedSubject.2 := by
                 continue;
             };
             let mut order: Vec<_> = (0..f.parameter_count).collect();
+            let mut initialized = BTreeSet::new();
             for block in &f.blocks[..b] {
                 for inst in &block.instructions {
-                    if let Action::Live { local } = inst.action {
-                        order.push(local.0);
+                    match inst.action {
+                        Action::Live { local } => order.push(local.0),
+                        Action::InitArray { local, .. } => {
+                            initialized.insert(local.0);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -209,7 +221,7 @@ def accepted : Acceptance checkedSubject.1 checkedSubject.2 := by
             }
             writeln!(
                 out,
-                "    (∃ {}, s = ⟨#[{}], ⟨{fid},{b},#[{}],#[]⟩, [], ds⟩ ∧",
+                "    (∃ {}, s = ⟨#[{}], ⟨{fid},{b},#[{}],#[],[],none⟩, [], ds⟩ ∧",
                 names.join(" "),
                 mem.join(","),
                 slots.join(",")
@@ -226,6 +238,14 @@ def accepted : Acceptance checkedSubject.1 checkedSubject.2 := by
                 .unwrap();
                 names.push(format!("⟨x{i},e{i},l{i},u{i}⟩"));
                 witnesses.push("by simp [*] <;> omega");
+            }
+            for (obj, slot) in order.iter().enumerate() {
+                if initialized.contains(slot) {
+                    writeln!(out, "      (∀ k, (c{obj} k).isSome = true) ∧").unwrap();
+                    names.push(format!("init{obj}"));
+                    witnesses
+                        .push("by intro k; first | rfl | (split <;> first | rfl | solve_by_elim)");
+                }
             }
             out.push_str("      True) ∨\n");
             names.insert(eq, "rfl".into());
@@ -288,24 +308,45 @@ theorem verified_execution {fn : Nat} {args : Array Value} {ds : List Bool} {s t
     (reach : Reaches checkedSubject.1 s (.running t)) :
     holds checkedSubject.1 checkedSubject.2 t :=
   validator_sound accepted entry reach
+
+theorem verified_summaries {fn : Nat} {args : Array Value} {ds : List Bool} {s t : Machine}
+    (entry : enter checkedSubject.1 fn args #[] [] ds = .ok s)
+    (reach : Reaches checkedSubject.1 s (.running t)) :
+    summaryHolds checkedSubject.1 checkedSubject.2.contracts t :=
+  summary_sound accepted entry reach
 ",
     );
 }
 
-/// Validate candidate invariants and numeric claims against the original
-/// FIR. Return no partial verification on rejection, timeout or I/O error.
-/// Unknowns are counted first; unsupported counts other non-arithmetic goals.
+/// Check numeric, memory and call contracts against the concrete FIR.
+/// Unknown obligations are never counted as verified.
+/// Return no partial verification on rejection, timeout or I/O error.
 pub fn verify_lean(input: &LeanInput<'_, '_>) -> io::Result<LeanReport> {
     let report = &input.report;
     let mut result = LeanReport {
         version: None,
         verified: Vec::new(),
+        memory: Vec::new(),
         unknown: 0,
-        unsupported: 0,
+        summaries: BTreeSet::new(),
         certificate: None,
     };
     let mut unique = BTreeMap::new();
     let mut images = BTreeSet::new();
+    for block in input.program.functions.iter().flat_map(|f| &f.blocks) {
+        for inst in &block.instructions {
+            if let Action::Eval {
+                expr: super::Expr::Call { function, .. },
+                ..
+            } = &inst.action
+            {
+                result.summaries.insert(function.0);
+            }
+        }
+    }
+    if !result.summaries.is_empty() {
+        result.certificate = Some(prelude());
+    }
     for (obligation, goal) in report.obligations.iter().enumerate() {
         let safe = match goal.status {
             ProofStatus::Proven => true,
@@ -316,7 +357,8 @@ pub fn verify_lean(input: &LeanInput<'_, '_>) -> io::Result<LeanReport> {
             }
         };
         let Some(claim) = Claim::from_predicate(&goal.predicate)? else {
-            result.unsupported += 1;
+            result.certificate.get_or_insert_with(prelude);
+            result.memory.push(obligation);
             continue;
         };
         // Two claims can use the same result interval but derive it from
@@ -389,15 +431,22 @@ pub fn verify_lean(input: &LeanInput<'_, '_>) -> io::Result<LeanReport> {
             )
             .unwrap();
         }
-        source.push_str("] checkedSubject.1 checkedSubject.2 accepted\n");
+        writeln!(
+            source,
+            "] #{:?} #{} checkedSubject.1 checkedSubject.2 accepted",
+            result.memory,
+            serde_json::to_string(&result.summaries)?
+        )
+        .unwrap();
+        let count = unique.len() + result.memory.len() + result.summaries.len();
         // Require positive acknowledgement in addition to a successful exit.
         writeln!(
             source,
             "#eval IO.println (\"foxguard:{}:\" ++ Lean.versionString)",
-            unique.len()
+            count
         )
         .unwrap();
-        result.version = Some(replay(source, unique.len())?);
+        result.version = Some(replay(source, count)?);
     }
     Ok(result)
 }

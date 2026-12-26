@@ -177,12 +177,45 @@ def allocate (m : Memory) (old : Option (Nat × Region)) (size : Nat)
     ((retire m old).push (some fresh), .ptr m.size 0)
   else (m, .null)
 
+-- Ghost state only for actual calls. Arguments are immutable even after
+-- reassignment. The incoming memory separates caller storage from fresh
+-- IDs and records which cells must survive a resize.
+structure Invocation where
+  args : Array Value
+  incoming : Memory
+  writes : List (Nat × Int) := []
+
 structure Frame where
   fn : Nat
   block : Nat := 0
   slots : Array (Option Nat)
   -- The next PC is values.size. Non-evals consume an index but have no value.
   values : Array (Option Value) := #[]
+  -- Ghost ledger, not a source of liveness. Keep each successful allocation
+  -- (block, PC, object), even after free, to distinguish loss from failure.
+  owned : List (Nat × Nat × Nat) := []
+  invocation : Option Invocation := none
+
+def Frame.wrote (f : Frame) (id : Nat) (i : Int) : Frame :=
+  match f.invocation with
+  | none => f
+  | some a =>
+    if id < a.incoming.size then
+      { f with invocation := some { a with writes := (id,i) :: a.writes } }
+    else f
+
+def Frame.acquire (f : Frame) (id : Nat) : Frame :=
+  { f with owned := (f.block, f.values.size, id) :: f.owned }
+
+def Frame.receive (caller callee : Frame) (v : Value) : Frame :=
+  let caller := match caller.invocation, callee.invocation with
+    | some a, some child =>
+      { caller with invocation := some { a with writes := child.writes ++ a.writes } }
+    | _, _ => caller
+  match v with
+  | .ptr id _ =>
+    if callee.owned.any (fun a => a.2.2 == id) then caller.acquire id else caller
+  | _ => caller
 
 structure Machine where
   mem : Memory
@@ -232,15 +265,22 @@ def enter (p : Program) (fn : Nat) (args : Array Value) (mem : Memory)
     let v ← get args i
     if !ty.accepts v then throw .malformed
     if let .int n := v then let _ ← signed n
+    -- Check against *incoming* memory. A forged pointer must not start
+    -- referring to a slot allocated while binding an earlier argument.
+    if let .ptr id _ := v then let _ ← region mem id
     slots := slots.setIfInBounds i (some m.size)
     m := m.push (some ⟨false, ty, 1, fun _ => some v⟩)
-  return ⟨m, { fn, slots }, callers, decisions⟩
+  let invocation := if callers.isEmpty then none else some { args, incoming := mem : Invocation }
+  return ⟨m, { fn, slots, invocation }, callers, decisions⟩
 
 def mallocStep (s : Machine) (ty : Ty) (old : Option (Nat × Region))
     (bytes : Nat) (zeroed : Bool) : Checked Outcome := do
   let size ← checkBytes (← (← s.value bytes).integer)
   let (mem, v) := allocate s.mem old size zeroed (s.decisions.headD true)
-  let next := { s with mem, decisions := s.decisions.drop 1 }
+  let frame := match v with
+    | .ptr id _ => s.frame.acquire id
+    | _ => s.frame
+  let next := { s with mem, frame, decisions := s.decisions.drop 1 }
   next.finish ty v
 
 def evaluate (p : Program) (s : Machine) (ty : Ty) (e : Expr) : Checked Outcome := do
@@ -297,7 +337,7 @@ def action (p : Program) (f : Func) (s : Machine) (a : Action) : Checked Outcome
   | .store place x =>
     let (id, i) ← s.address place
     let r ← store (← region s.mem id) i (← s.value x)
-    let next := { s with mem := s.mem.setIfInBounds id (some r) }
+    let next := { s with mem := s.mem.setIfInBounds id (some r), frame := frame.wrote id i }
     return next.advance
   | .initArray slot ids =>
     let id ← lookup frame.slots slot
@@ -326,7 +366,7 @@ def terminate (f : Func) (s : Machine) (edge : Edge) : Checked Outcome := do
     match s.callers with
     | [] => return .done v s.mem
     | (ty, frame) :: callers =>
-      let next := { s with frame, callers }
+      let next := { s with frame := frame.receive s.frame v, callers }
       next.finish ty v
 
 def dispatch (p : Program) (s : Machine) : Checked Outcome := do

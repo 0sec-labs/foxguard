@@ -184,7 +184,7 @@ impl Facts {
 /// Generate obligations from the same stabilized states as `check_ownership`.
 /// The array index identifies each obligation. No partial report on failure.
 pub fn proof_obligations<'s>(module: &Module<'s>) -> Result<ProofReport<'s>, Diagnostic> {
-    collect(module, None)
+    collect(module, None).map(|(report, _)| report)
 }
 
 /// Input to translation validation. The CFG and block invariants come from
@@ -194,6 +194,7 @@ pub struct LeanInput<'a, 's> {
     pub(in crate::fir) program: &'a Module<'s>,
     pub report: ProofReport<'s>,
     pub(in crate::fir) entries: Vec<Vec<Option<EntryFacts>>>,
+    summaries: Vec<Summary>,
 }
 
 #[derive(Serialize)]
@@ -207,18 +208,19 @@ pub(in crate::fir) struct EntryFacts {
 
 pub fn lean_input<'a, 's>(module: &'a Module<'s>) -> Result<LeanInput<'a, 's>, Diagnostic> {
     let mut entries = Vec::with_capacity(module.functions.len());
-    let report = collect(module, Some(&mut entries))?;
+    let (report, summaries) = collect(module, Some(&mut entries))?;
     Ok(LeanInput {
         program: module,
         report,
         entries,
+        summaries,
     })
 }
 
 fn collect<'s>(
     module: &Module<'s>,
     entries: Option<&mut Vec<Vec<Option<EntryFacts>>>>,
-) -> Result<ProofReport<'s>, Diagnostic> {
+) -> Result<(ProofReport<'s>, Vec<Summary>), Diagnostic> {
     let mut report = ProofReport {
         schema_version: 1,
         fir_schema_version: module.schema_version,
@@ -226,6 +228,6 @@ fn collect<'s>(
         counts: ProofCounts::default(),
         obligations: Vec::new(),
     };
-    analyze(module, Output::Proof(&mut report, entries))?;
-    Ok(report)
+    let summaries = analyze(module, Output::Proof(&mut report, entries))?;
+    Ok((report, summaries))
 }

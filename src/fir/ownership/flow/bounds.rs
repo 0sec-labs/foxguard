@@ -209,11 +209,18 @@ impl Pass<'_, '_> {
     }
 
     pub(super) fn check_offset(&mut self, state: &State, block: &Block, value: ValueId) {
+        let targets = state.pointer(block, value, self.summaries);
         if self.diagnostics.is_none() && self.proof.is_none() {
+            // Pointer formation checks its base even if the resulting
+            // pointer is only returned, never read or written through.
+            for target in targets {
+                if let Target::NullArgument(i) = target {
+                    self.summary.params[i].requires_nonnull = true;
+                }
+            }
             return;
         }
         let at = state.number(block, value, self.summaries);
-        let targets = state.pointer(block, value, self.summaries);
         if let Some(proof) = &mut self.proof {
             let Expr::Offset { base, .. } = *expr(block, value) else {
                 unreachable!()
@@ -247,8 +254,19 @@ impl Pass<'_, '_> {
         }
     }
 
-    pub(super) fn valid_base(&mut self, offset: Num, span: Span) -> bool {
-        if matches!(offset, Num::Const(n) if n != 0) {
+    pub(super) fn valid_base(&mut self, targets: &Targets, offset: Num, span: Span) -> bool {
+        // Relative to a formal, a nonzero displacement can still resolve
+        // to the allocation base. Record attempts, including faulting ones.
+        let mut relative = false;
+        for &target in targets {
+            if let Target::Argument(i) = target {
+                relative = true;
+                let effect = &mut self.summary.params[i];
+                effect.may_free = true;
+                merge_num(&mut effect.release_offset, offset);
+            }
+        }
+        if !relative && matches!(offset, Num::Const(n) if n != 0) {
             self.report(InvalidFree, span, None, || {
                 "free and realloc require the base of an allocation".into()
             });
@@ -262,15 +280,16 @@ impl Pass<'_, '_> {
         state: &mut State,
         block: &Block,
         pointer: ValueId,
+        delta: Num,
         len: Num,
         span: Span,
     ) -> Result<(), Diagnostic> {
         let targets = state.pointer(block, pointer, self.summaries);
-        let offset = state.number(block, pointer, self.summaries);
+        let offset = state.number(block, pointer, self.summaries).add(delta);
         if let Some(proof) = &mut self.proof {
             proof.release(state, &targets, offset, span, true);
         }
-        let base = self.valid_base(offset, span);
+        let base = self.valid_base(&targets, offset, span);
         let via = holder(block, pointer);
         let mut region = Region::new(len, false);
         let site = span.start_byte;
@@ -312,9 +331,6 @@ impl Pass<'_, '_> {
                             }
                         }
                         r.released = true;
-                        if let Target::Argument(i) = target {
-                            self.summary.params[i].may_free = true;
-                        }
                     }
                     _ => {}
                 }

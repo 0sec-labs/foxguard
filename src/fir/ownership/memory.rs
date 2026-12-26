@@ -11,6 +11,12 @@ pub(super) enum Num {
     Unknown,
 }
 
+impl Serialize for Num {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Facts::default().term(*self).serialize(serializer)
+    }
+}
+
 impl Num {
     pub const ZERO: Self = Self::Const(0);
 
@@ -100,7 +106,7 @@ pub(super) fn merge_num(dest: &mut Option<Num>, value: Num) {
 
 /// No allocation proportional to the size in the input program. A zeroed
 /// prefix and individual writes are definite facts, intersected on joins.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub(super) struct Region {
     pub len: Num,
     prefix: i64,

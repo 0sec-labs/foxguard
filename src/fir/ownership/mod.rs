@@ -52,7 +52,8 @@ pub enum OwnershipCode {
 // Local and parameter indices belong to the current function. A pointer
 // parameter may be null: keep that alternative separate so a callee guard
 // can remove it without losing the non-null argument's provenance.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(tag = "kind", content = "parameter", rename_all = "camelCase")]
 enum Target {
     Local(usize),
     Argument(usize),
@@ -75,7 +76,8 @@ impl Target {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Effect {
     /// Reads the original contents before a guaranteed write.
     read: bool,
@@ -114,7 +116,8 @@ impl Effect {
     };
 }
 
-#[derive(Default, Debug, Eq, PartialEq)]
+#[derive(Default, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Summary {
     params: Vec<Effect>,
     returned: Targets,
@@ -155,7 +158,10 @@ enum Output<'a, 's> {
     ),
 }
 
-fn analyze<'s>(module: &Module<'s>, mut output: Output<'_, 's>) -> Result<(), Diagnostic> {
+fn analyze<'s>(
+    module: &Module<'s>,
+    mut output: Output<'_, 's>,
+) -> Result<Vec<Summary>, Diagnostic> {
     let mut summaries = Vec::with_capacity(module.functions.len());
     for (index, function) in module.functions.iter().enumerate() {
         // FIR permits calls only to earlier definitions and to self. Close
@@ -220,7 +226,7 @@ fn analyze<'s>(module: &Module<'s>, mut output: Output<'_, 's>) -> Result<(), Di
             &mut budget,
         )?;
     }
-    Ok(())
+    Ok(summaries)
 }
 
 // Bound work from CFG fan-out, alias sets and recursive fixed points. The
