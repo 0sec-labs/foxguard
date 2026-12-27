@@ -7,7 +7,7 @@ use crate::path_identity::{finding_path_key, stored_path_key};
 use crate::rules::RuleRegistry;
 use crate::scan_plan::resolve_diff_changed_paths;
 use crate::Finding;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -192,15 +192,24 @@ pub fn diff_findings(current: Vec<Finding>, base: Vec<Finding>) -> DiffResult {
 fn diff_findings_with_root(current: Vec<Finding>, base: Vec<Finding>, root: &Path) -> DiffResult {
     let total_current = current.len();
 
-    let base_keys: HashSet<(String, String, String)> = base
-        .iter()
-        .map(|finding| stored_finding_key(root, finding))
-        .collect();
+    // The base keys are a multiset, not a set: a key stands for as many findings as the base holds with it. Two
+    // copies of the same flaw at different lines share a key, so counting them keeps a newly added copy new
+    // instead of letting one base finding excuse every copy a change adds.
+    let mut remaining: HashMap<(String, String, String), usize> = HashMap::new();
+    for finding in &base {
+        *remaining
+            .entry(stored_finding_key(root, finding))
+            .or_insert(0) += 1;
+    }
 
-    let new_findings: Vec<Finding> = current
-        .into_iter()
-        .filter(|finding| !base_keys.contains(&current_finding_key(root, finding)))
-        .collect();
+    let mut new_findings: Vec<Finding> = Vec::new();
+    for finding in current {
+        let key = current_finding_key(root, &finding);
+        match remaining.get_mut(&key) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => new_findings.push(finding),
+        }
+    }
 
     let existing_count = total_current - new_findings.len();
 
@@ -488,6 +497,40 @@ mod tests {
         let result = diff_findings(current, base);
         assert_eq!(result.new_findings.len(), 1);
         assert_eq!(result.existing_count, 0);
+    }
+
+    #[test]
+    fn test_diff_findings_extra_copy_of_a_known_finding_is_new() {
+        // The same flaw twice in one file, at different lines, shares one key. A change that adds a third copy
+        // introduces one new finding, not none.
+        let base = vec![
+            make_finding("rule-1", "app.js", 4, "eval(input)"),
+            make_finding("rule-1", "app.js", 9, "eval(input)"),
+        ];
+        let current = vec![
+            make_finding("rule-1", "app.js", 4, "eval(input)"),
+            make_finding("rule-1", "app.js", 9, "eval(input)"),
+            make_finding("rule-1", "app.js", 14, "eval(input)"),
+        ];
+
+        let result = diff_findings(current, base);
+        assert_eq!(result.new_findings.len(), 1);
+        assert_eq!(result.new_findings[0].line, 14);
+        assert_eq!(result.total_current, 3);
+        assert_eq!(result.existing_count, 2);
+    }
+
+    #[test]
+    fn test_diff_findings_removing_a_copy_adds_nothing() {
+        let base = vec![
+            make_finding("rule-1", "app.js", 4, "eval(input)"),
+            make_finding("rule-1", "app.js", 9, "eval(input)"),
+        ];
+        let current = vec![make_finding("rule-1", "app.js", 4, "eval(input)")];
+
+        let result = diff_findings(current, base);
+        assert!(result.new_findings.is_empty());
+        assert_eq!(result.existing_count, 1);
     }
 
     #[test]
