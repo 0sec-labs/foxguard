@@ -821,14 +821,6 @@ impl<'a> TaintLanguageAdapter<CrossFileInfo<'a>> for PhpTaintAdapter {
             }
         }
     }
-
-    fn expression_taint(
-        expr: Node<'_>,
-        ctx: &PhpCtx<'_>,
-        state: &TaintState,
-    ) -> Option<(String, usize)> {
-        expression_taint(expr, ctx, state)
-    }
 }
 
 // ─── Internal helpers ────────────────────────────────────────────────────────
@@ -1526,7 +1518,7 @@ fn expression_taint(
     // Int/bool casts are sanitizers; string/array casts propagate taint.
     if expr.kind() == "cast_expression" && !is_sanitizer_cast(expr, ctx.source) {
         // The expression being cast is the last named child.
-        if let Some(inner) = expr.named_child(expr.named_child_count().saturating_sub(1)) {
+        if let Some(inner) = expr.named_child(expr.named_child_count().saturating_sub(1) as u32) {
             return expression_taint(inner, ctx, state);
         }
     }
@@ -1710,6 +1702,8 @@ fn match_source(node: Node<'_>, source: &str, spec: &TaintSpec) -> Option<String
             | NodeMatcher::TypedName { .. }
             // Java-only typed-assignment sink; no-op in source position here.
             | NodeMatcher::TypedAssignTarget { .. }
+            | NodeMatcher::TypedReceiverCall { .. }
+            | NodeMatcher::TypedConstructorSink { .. }
             // Ellipsis-string source `"..."`; no PHP registry rule uses this
             // source shape, so the PHP engine does not seed string literals.
             | NodeMatcher::LiteralString { .. }

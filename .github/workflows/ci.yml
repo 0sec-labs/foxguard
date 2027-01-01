@@ -11,125 +11,128 @@ env:
   NODE_VERSION: "22.23.4"
 
 jobs:
-  fmt:
-    name: Format
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - run: cargo fmt --check
-
-  clippy:
-    name: Clippy
+  rust:
+    name: foxguard (${{ matrix.os }})
+    # macOS runs in the advisory foxguard-macos.yml so a slow hosted macOS runner never holds a pull request.
     runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-clippy-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cargo-clippy-
-      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
-
-  test:
-    name: Test
-    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
+    env:
+      # Single source of truth for the Semgrep version the parity tests and the
+      # nightly parity job use. Bump deliberately with a parity-test run.
+      SEMGREP_VERSION: "1.163.0"
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: bash scripts/ensure-rust.sh
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cargo-test-
-      - run: cargo test --locked --all-features
-      - name: Run sealed 0research negative controls
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-rust-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cargo-rust-
+      - name: Format
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all --check
+      - name: Clippy
+        # --all-features also covers the optional GitHub App receiver (feature `github-app`).
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Test
+        run: cargo test --locked --all-features
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          python-version: "3.12"
+      - name: Semgrep parity suites
         if: matrix.os == 'ubuntu-latest'
         run: |
-          cargo build --bin foxguard
+          pip install "semgrep==${SEMGREP_VERSION}"
+          for t in semgrep_parity semgrep_parity_javascript semgrep_parity_go semgrep_parity_java semgrep_parity_c semgrep_parity_kotlin semgrep_parity_haskell semgrep_parity_inverse; do
+            cargo test --locked --test "$t"
+          done
+      - name: Benchmark corpus metadata and sealed negative controls
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          python3 benchmarks/precision/precision.py validate
+          python3 -m unittest benchmarks/precision/test_zero_research.py benchmarks/precision/test_fixed_cases_v2.py
+          python3 -m unittest discover -s benchmarks/fixed-negative-controls-v2 -p 'test_*.py'
+          python3 -m unittest discover -s benchmarks/held-out-capability-v1 -p 'test_*.py'
+          cargo build --locked --bin foxguard
           ref=$(python3 benchmarks/fixed-negative-controls-v2/fixed_controls.py run \
             --candidate-id "ci-${GITHUB_SHA}" \
             --champion-binary target/debug/foxguard \
             --challenger-binary target/debug/foxguard \
             --champion-source-root . \
             --challenger-source-root . \
-            --results-dir /tmp/foxguard-negative-controls/raw \
-            --output /tmp/foxguard-negative-controls/evidence.json)
+            --results-dir "$RUNNER_TEMP/foxguard-negative-controls/raw" \
+            --output "$RUNNER_TEMP/foxguard-negative-controls/evidence.json")
           python3 benchmarks/fixed-negative-controls-v2/fixed_controls.py verify \
-            --artifact /tmp/foxguard-negative-controls/evidence.json \
+            --artifact "$RUNNER_TEMP/foxguard-negative-controls/evidence.json" \
             --ref "$ref"
+      - name: Dogfood (foxguard scans its own source)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin foxguard
+          fg=target/release/foxguard
+          "$fg" --severity high src/
+          "$fg" secrets src/
+          # Bypass .foxguard.yml so the repo baseline does not suppress fixture findings.
+          if "$fg" --config /dev/null tests/fixtures/ >/dev/null 2>&1; then
+            echo "::error::Expected foxguard to find issues in test fixtures but it exited clean"
+            exit 1
+          fi
+      - name: Cache the pinned OWASP Benchmark checkout
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
+        with:
+          path: ${{ runner.temp }}/bench-compare
+          # The checkout is pinned by commit (scripts/owasp-guard.mjs), so the key never needs to change.
+          key: owasp-benchmark-2734ae486356765ea4e45393a28e20bcb5047f8c
+      - name: OWASP Benchmark precision guard
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          BENCH_COMPARE_CACHE: ${{ runner.temp }}/bench-compare
+        # All 2,740 cases (no subset): one scan takes seconds. Fails when false positives rise above, or true
+        # positives fall below, the recorded limits in scripts/owasp-guard.json.
+        run: node scripts/owasp-guard.mjs --foxguard "$GITHUB_WORKSPACE/target/release/foxguard" --check
 
-  rule-inventory-check:
-    name: Rule Inventory
+  glibc:
+    name: glibc baseline (linux)
+    # Cheap pull-request version of the release guard. foxguard-release.yml builds the Linux binary in a
+    # glibc 2.28 image and checks it; here the same build is cached by everything that decides the glibc
+    # floor (dependency lock, toolchain pin, build script and its pinned image digests), so it is rebuilt
+    # only when one of those changes, not on every source edit.
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-rule-inventory-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-rule-inventory-
-      - name: Verify native rule registration and filtering
-        run: "cargo test --locked --lib rules::tests::"
-
-  semgrep-parity:
-    name: Semgrep Parity
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v6
+          persist-credentials: false
+      - name: Restore the glibc 2.28 Foxguard build
+        id: foxguard-compat
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
         with:
-          python-version: "3.12"
-      - uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ubuntu-cargo-semgrep-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ubuntu-cargo-semgrep-
-      - name: Install semgrep
-        # Pin Semgrep to a known version so parity-test drift comes from foxguard changes, not upstream behavior changes. Bump deliberately via PR + parity-test run.
-        run: pip install semgrep==1.163.0
-      - name: Run Semgrep parity suite (Python)
-        run: cargo test --test semgrep_parity
-      - name: Run Semgrep parity suite (JavaScript)
-        run: cargo test --test semgrep_parity_javascript
-      - name: Run Semgrep parity suite (Go)
-        run: cargo test --test semgrep_parity_go
-      - name: Run Semgrep parity suite (Java)
-        run: cargo test --test semgrep_parity_java
-      - name: Run Semgrep parity suite (C)
-        run: cargo test --test semgrep_parity_c
-      - name: Run Semgrep parity suite (Kotlin)
-        run: cargo test --test semgrep_parity_kotlin
-      - name: Run Semgrep parity suite (Haskell)
-        run: cargo test --test semgrep_parity_haskell
-      - name: Run Semgrep parity suite (inverse / unsupported-skip)
-        run: cargo test --test semgrep_parity_inverse
+          path: dist-bin/foxguard-linux-x64
+          key: foxguard-compat-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'build.rs', 'scripts/build-foxguard-linux-compat.sh', 'scripts/ensure-rust.sh') }}
+      - name: Build Foxguard in the glibc 2.28 image
+        # The script runs scripts/check-glibc-baseline.sh on the result itself.
+        if: steps.foxguard-compat.outputs.cache-hit != 'true'
+        run: bash scripts/build-foxguard-linux-compat.sh dist-bin/foxguard-linux-x64
+      - name: Check the Foxguard glibc baseline
+        run: bash scripts/check-glibc-baseline.sh dist-bin/foxguard-linux-x64
+      - name: Prove the binary runs on the supported distributions
+        run: bash scripts/verify-foxguard-containers.sh dist-bin/foxguard-linux-x64
 
   website:
     name: Website Build
@@ -138,8 +141,8 @@ jobs:
       run:
         working-directory: www
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
@@ -154,8 +157,8 @@ jobs:
       run:
         working-directory: vscode-extension
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
@@ -170,8 +173,8 @@ jobs:
       run:
         working-directory: packages/npm
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
       - run: npm test
@@ -181,7 +184,7 @@ jobs:
     name: Script Syntax
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: bash -n action/entrypoint.sh
       - run: python3 action/test_count_terminal_findings.py
       - run: bash -n benchmarks/precision/run.sh
@@ -196,11 +199,16 @@ jobs:
       - run: bash -n plugins/claude-code/tests/test-compaction-state.sh
       - run: jq empty plugins/claude-code/hooks/hooks.json
       - run: bash plugins/claude-code/tests/test-compaction-state.sh
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
       - run: node --test scripts/verify-vscode-marketplace.test.mjs
+      - run: node --test scripts/owasp-guard.test.mjs scripts/linux-codeql-dirty-frag.test.mjs
       - run: bash -n scripts/release.sh
+      - run: |
+          for f in scripts/ensure-rust.sh scripts/build-foxguard-linux-compat.sh scripts/check-glibc-baseline.sh scripts/verify-foxguard-containers.sh; do
+            bash -n "$f"
+          done
 
   action-outputs:
     name: Action Outputs
@@ -210,7 +218,7 @@ jobs:
     env:
       BADGE_LABEL: 'audit "quoted" \ label'
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Create clean scan fixture
         run: |
           mkdir -p "$RUNNER_TEMP/action-fixture"
@@ -242,128 +250,25 @@ jobs:
           assert badge["message"] == "clean"
           PY
 
-  precision-corpus-metadata:
-    name: Precision Corpus Metadata
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
-        with:
-          python-version: "3.12"
-      - run: python3 benchmarks/precision/precision.py validate
-      - run: python3 -m unittest benchmarks/precision/test_zero_research.py benchmarks/precision/test_fixed_cases_v2.py
-      - run: python3 -m unittest discover -s benchmarks/fixed-negative-controls-v2 -p 'test_*.py'
-      - run: python3 -m unittest discover -s benchmarks/held-out-capability-v1 -p 'test_*.py'
-
   readme-version-refs:
     name: README Version Refs
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - name: Check README install refs match Cargo.toml
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check README install refs name one published vX.Y.Z release
+        # The GitHub Action and the pre-commit hook resolve vX.Y.Z releases (workflow.yml). Cargo.toml can be
+        # ahead of them: the pinned foxguard-vX.Y.Z releases for 0security (foxguard-release.yml) do not move
+        # these refs.
         run: |
-          cargo_v=$(grep '^version' Cargo.toml | head -1 | sed -E 's/version = "(.+)"/\1/')
           action_v=$(grep -oE '0sec-labs/foxguard/action@v[0-9]+\.[0-9]+\.[0-9]+' README.md | head -1 | sed -E 's/.*v(.+)/\1/')
           rev_v=$(grep -oE 'rev:\s+v[0-9]+\.[0-9]+\.[0-9]+' README.md | head -1 | sed -E 's/.*v(.+)/\1/')
-          fail=0
-          if [ "$action_v" != "$cargo_v" ]; then
-            echo "::error::action ref v$action_v != Cargo v$cargo_v"
-            fail=1
-          fi
-          if [ "$rev_v" != "$cargo_v" ]; then
-            echo "::error::pre-commit rev v$rev_v != Cargo v$cargo_v"
-            fail=1
-          fi
-          exit $fail
-
-  build:
-    name: Build Release
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-build-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cargo-build-
-      - run: cargo build --release --all-features
-
-  linux-compat:
-    name: Linux glibc compat
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
-        with:
-          toolchain: "1.88.0"
-          targets: x86_64-unknown-linux-musl
-      - name: Install musl tools
-        # Hosted runners include apt metadata; avoid an unbounded mirror refresh.
-        run: sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends musl-tools
-      - uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-musl-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-musl-cargo-
-      - name: Build static musl binary
-        run: cargo build --release --target x86_64-unknown-linux-musl
-      - name: Verify binary is static
-        run: |
-          file target/x86_64-unknown-linux-musl/release/foxguard
-          ldd target/x86_64-unknown-linux-musl/release/foxguard 2>&1 | grep -q "not a dynamic executable" || ldd target/x86_64-unknown-linux-musl/release/foxguard 2>&1 | grep -q "statically linked"
-      - name: Test binary across Linux distros
-        run: |
-          binary="target/x86_64-unknown-linux-musl/release/foxguard"
-          for image in ubuntu:20.04 ubuntu:22.04 debian:11 debian:12 fedora:38 alpine:3.18 amazonlinux:2023; do
-            echo "--- Testing on $image ---"
-            docker run --rm -v "$PWD:/work:ro" "$image" /work/$binary --version
-          done
-
-  dogfood:
-    name: Dogfood (foxguard scans itself)
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-build-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cargo-build-
-
-      - name: Build foxguard
-        run: cargo build --release
-
-      - name: Scan own source (must be clean)
-        run: ./target/release/foxguard --severity high src/
-
-      - name: Scan own source for secrets (must be clean)
-        run: ./target/release/foxguard secrets src/
-
-      - name: Verify fixture detection (must find issues)
-        run: |
-          # Bypass .foxguard.yml so the repo baseline does not suppress fixture findings.
-          if ./target/release/foxguard --config /dev/null tests/fixtures/ 2>&1; then
-            echo "::error::Expected foxguard to find issues in test fixtures but it exited clean"
+          if [ -z "$action_v" ] || [ "$action_v" != "$rev_v" ]; then
+            echo "::error::README action ref v$action_v and pre-commit rev v$rev_v must name the same release"
             exit 1
-          else
-            echo "Fixtures correctly detected — foxguard found issues as expected"
+          fi
+          if [ -z "$(git ls-remote --tags "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/v$action_v")" ]; then
+            echo "::error::README refs v$action_v, which is not a published tag"
+            exit 1
           fi

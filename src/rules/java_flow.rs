@@ -22,8 +22,48 @@
 //! statements) is *maybe tainted*, so using this check to suppress findings
 //! never hides a flow it cannot explain.
 
+use crate::rules::java_index::{self, ImportCtx, JavaProjectIndex};
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
+use std::sync::Arc;
 use tree_sitter::Node;
+
+use crate::rules::java_scope::has_modifier;
+mod constants;
+pub(crate) mod encoders;
+mod values;
+use values::*;
+
+pub(crate) use constants::is_static_final_field_access;
+
+thread_local! {
+    /// The index of the project being scanned, installed by the scanner around
+    /// the analysis of one file (see [`install_project_index`]). Without it
+    /// only declarations in the scanned file are readable.
+    static PROJECT_INDEX: RefCell<Option<Arc<JavaProjectIndex>>> = const { RefCell::new(None) };
+}
+
+/// Keeps a project index installed on this thread until dropped.
+pub struct ProjectIndexGuard(Option<Arc<JavaProjectIndex>>);
+
+impl Drop for ProjectIndexGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        PROJECT_INDEX.with(|p| *p.borrow_mut() = prev);
+    }
+}
+
+/// Make `index` the project index for the flow checks run on this thread
+/// until the guard is dropped. The scanner installs it per file, so concurrent
+/// scans of different projects never see each other's index.
+pub fn install_project_index(index: Arc<JavaProjectIndex>) -> ProjectIndexGuard {
+    let prev = PROJECT_INDEX.with(|p| p.borrow_mut().replace(index));
+    ProjectIndexGuard(prev)
+}
+
+pub(crate) fn current_project_index() -> Option<Arc<JavaProjectIndex>> {
+    PROJECT_INDEX.with(|p| p.borrow().clone())
+}
 
 /// Output encoders whose result is safe inside an HTML response.
 const HTML_ENCODERS: &[&str] = &[
@@ -77,6 +117,158 @@ const STRING_PASSTHROUGH: &[&str] = &[
     "charAt",
 ];
 
+/// Method names that read from the outside world even when every argument is a
+/// constant, so their result is never provably free of external input.
+const READS_EXTERNAL_INPUT: &[&str] = &[
+    // Reads of files, sockets, streams, classpath resources and databases: the
+    // result depends on what is stored or sent, not on the arguments.
+    "lines",
+    "list",
+    "listFiles",
+    "walk",
+    "newBufferedReader",
+    "newInputStream",
+    "openStream",
+    "openConnection",
+    "getContent",
+    "getResourceAsStream",
+    "readFully",
+    "readUTF",
+    "readObject",
+    "readLine",
+    "accept",
+    "receive",
+    "executeQuery",
+    "getString",
+    "getObject",
+    "getenv",
+    "readLine",
+    "read",
+    "readAllLines",
+    "readAllBytes",
+    "readString",
+    "nextLine",
+    "next",
+    "getParameter",
+    "getParameterValues",
+    "getParameterMap",
+    "getHeader",
+    "getHeaders",
+    "getCookies",
+    "getQueryString",
+    "getRequestURI",
+    "getRequestURL",
+    "getInputStream",
+    "getReader",
+    "getPathInfo",
+];
+
+/// Whether `Type.method(safe args)` on a project type that is not declared in
+/// the scanned file (so its body cannot be read) is assumed to return a safe
+/// value because its arguments are safe.
+///
+/// `false` (the default) is sound: such a helper is unknown, because it may
+/// ignore its arguments and read request, thread or static state. The price is
+/// extra false alarms on code that routes constants through helper factories
+/// declared in other files; the later verification step is the place to prune
+/// them. `true` restores the old assumption (it recovers that precision but can
+/// hide a real finding behind e.g. `exec(Helper.currentInput())`). This is a
+/// build-time constant, not a user-facing option. See `docs/precision.md`.
+const TRUST_UNRESOLVED_PROJECT_HELPERS: bool = false;
+
+/// Accessors of per-request or per-thread state: what they return does not
+/// depend on their arguments.
+const READS_REQUEST_CONTEXT: &[&str] = &[
+    "getAttribute",
+    "getAttributes",
+    "getSession",
+    "getRequest",
+    "getRequestAttributes",
+    "currentRequestAttributes",
+    "getAuthentication",
+    "getPrincipal",
+    "getUserPrincipal",
+    "getRemoteUser",
+    "getContext",
+];
+
+/// Types whose static methods read request, thread or security context rather
+/// than their arguments.
+const REQUEST_CONTEXT_TYPES: &[&str] = &[
+    "RequestContextHolder",
+    "SecurityContextHolder",
+    "LocaleContextHolder",
+    "TransactionSynchronizationManager",
+    "MDC",
+    "ThreadContext",
+    "ServletActionContext",
+    "ActionContext",
+    "FacesContext",
+    "ExternalContext",
+    "ServletRequestAttributes",
+    "RequestAttributes",
+];
+
+/// Package prefixes of the JDK and widely used libraries.
+const LIBRARY_PREFIXES: &[&str] = &[
+    "java.",
+    "javax.",
+    "jakarta.",
+    "org.w3c.",
+    "org.xml.",
+    "org.apache.",
+    "com.google.",
+    "org.springframework.",
+    "org.slf4j.",
+    "org.owasp.esapi.",
+    "org.owasp.encoder.",
+    "org.json.",
+    "com.fasterxml.",
+];
+
+/// JDK types usable without an import, or commonly brought in by a wildcard.
+const JDK_TYPES: &[&str] = &[
+    "String",
+    "Integer",
+    "Long",
+    "Double",
+    "Float",
+    "Short",
+    "Byte",
+    "Boolean",
+    "Character",
+    "Math",
+    "StrictMath",
+    "System",
+    "Objects",
+    "Arrays",
+    "Collections",
+    "List",
+    "Set",
+    "Map",
+    "Optional",
+    "UUID",
+    "Paths",
+    "Path",
+    "Files",
+    "Base64",
+    "Pattern",
+    "Collectors",
+    "Stream",
+    "StandardCharsets",
+    "Instant",
+    "LocalDate",
+    "LocalDateTime",
+    "Duration",
+    "Locale",
+    "BigInteger",
+    "BigDecimal",
+    "Thread",
+    "Character",
+    "Number",
+    "Enum",
+];
+
 const MAX_DEPTH: usize = 3;
 const STEP_BUDGET: usize = 50_000;
 
@@ -118,6 +310,16 @@ impl Val {
             self,
             Val::Int(_) | Val::Char(_) | Val::Bool(_) | Val::Str(_) | Val::Null
         )
+    }
+
+    /// A value of a number or boolean type: constants stay known, anything else
+    /// is merely safe.
+    fn degrade_to_safe(self) -> Val {
+        if self.is_const() {
+            self
+        } else {
+            Val::Safe
+        }
     }
 
     fn degrade(&self) -> Val {
@@ -180,11 +382,26 @@ struct Interp<'a> {
     src: &'a str,
     root: Node<'a>,
     html: bool,
+    /// `Some(names)`: calls to helpers that receive only safe arguments count
+    /// as safe, except calls to a method in `names` (the rule's own sources).
+    /// `None`: every call we cannot interpret is not proven safe.
+    trusted_helpers: Option<Vec<String>>,
     depth: usize,
+    /// Nesting of field initialisers being evaluated for constant lookups.
+    const_depth: usize,
+    /// Fields whose initialisers are being evaluated, innermost last: a field
+    /// that reaches itself again is not a constant.
+    const_stack: Vec<String>,
+    /// Types and fields of the whole scanned project, when known.
+    index: Option<Arc<JavaProjectIndex>>,
+    /// Package and imports of the file being interpreted.
+    ctx: OnceCell<ImportCtx>,
     steps: usize,
     aborted: bool,
     /// Sink byte range -> every argument safe on every visit.
     rec: HashMap<(usize, usize), bool>,
+    /// Per-argument safety of each recorded call, merged across visits.
+    rec_args: HashMap<(usize, usize), Vec<bool>>,
     returns: Vec<Val>,
     /// Environments captured at `break`/`continue`, joined at the enclosing
     /// loop or switch exit so a value assigned just before leaving survives.
@@ -194,7 +411,20 @@ struct Interp<'a> {
 /// True when the call or `new` expression `call` sits in a method body and
 /// every argument is proven safe on every path that reaches it. With `html`
 /// set, known HTML encoders count as sanitisers (use for XSS sinks only).
-pub fn sink_args_safe(call: Node<'_>, source: &str, html: bool) -> bool {
+pub fn sink_args_safe(call: Node<'_>, source: &str, html: bool, only: &[usize]) -> bool {
+    sink_args_safe_with(call, source, html, only, Some(Vec::new()))
+}
+
+/// Like [`sink_args_safe`], with control over whether helper calls that receive
+/// only safe arguments are trusted to return safe values (see
+/// `Interp::trusted_helpers`).
+pub fn sink_args_safe_with(
+    call: Node<'_>,
+    source: &str,
+    html: bool,
+    only: &[usize],
+    trusted_helpers: Option<Vec<String>>,
+) -> bool {
     let mut method = call;
     loop {
         match method.kind() {
@@ -212,28 +442,69 @@ pub fn sink_args_safe(call: Node<'_>, source: &str, html: bool) -> bool {
     let Some(body) = method.child_by_field_name("body") else {
         return false;
     };
-    let mut it = Interp {
-        src: source,
-        root,
-        html,
-        depth: 0,
-        steps: 0,
-        aborted: false,
-        rec: HashMap::new(),
-        returns: Vec::new(),
-        exits: Vec::new(),
-    };
+    let mut it = Interp::new(source, root, html, trusted_helpers);
+    // Parameters are caller-controlled: seed them so they shadow any field.
     let mut env = Env::new();
+    if let Some(ps) = method.child_by_field_name("parameters") {
+        let mut c = ps.walk();
+        for p in ps.named_children(&mut c) {
+            let name = p.child_by_field_name("name").or_else(|| {
+                let mut c2 = p.walk();
+                let found = p
+                    .named_children(&mut c2)
+                    .find_map(|d| d.child_by_field_name("name"));
+                found
+            });
+            if let Some(n) = name {
+                let non_html = html
+                    && p.child_by_field_name("type")
+                        .is_some_and(|t| is_non_html_type(it.text(t)));
+                let name = it.text(n).to_string();
+                if non_html {
+                    env.insert(non_html_marker(&name), Val::Safe);
+                    env.insert(name, Val::Safe);
+                } else {
+                    env.insert(name, Val::Maybe);
+                }
+            }
+        }
+    }
     it.exec(body, &mut env);
-    !it.aborted
-        && it
-            .rec
-            .get(&(call.start_byte(), call.end_byte()))
-            .copied()
-            .unwrap_or(false)
+    let key = (call.start_byte(), call.end_byte());
+    if it.aborted {
+        return false;
+    }
+    if only.is_empty() {
+        return it.rec.get(&key).copied().unwrap_or(false);
+    }
+    // Only the listed argument positions have to be proven safe.
+    match it.rec_args.get(&key) {
+        Some(args) => only.iter().all(|i| args.get(*i).copied().unwrap_or(true)),
+        None => false,
+    }
 }
 
 impl<'a> Interp<'a> {
+    fn new(src: &'a str, root: Node<'a>, html: bool, trusted_helpers: Option<Vec<String>>) -> Self {
+        Interp {
+            src,
+            root,
+            html,
+            trusted_helpers,
+            depth: 0,
+            const_depth: 0,
+            const_stack: Vec::new(),
+            index: current_project_index(),
+            ctx: OnceCell::new(),
+            steps: 0,
+            aborted: false,
+            rec: HashMap::new(),
+            rec_args: HashMap::new(),
+            returns: Vec::new(),
+            exits: Vec::new(),
+        }
+    }
+
     fn text(&self, n: Node<'_>) -> &'a str {
         &self.src[n.byte_range()]
     }
@@ -272,10 +543,17 @@ impl<'a> Interp<'a> {
                     let Some(name) = d.child_by_field_name("name") else {
                         continue;
                     };
+                    let non_html = self.html
+                        && node
+                            .child_by_field_name("type")
+                            .is_some_and(|t| is_non_html_type(self.text(t)));
                     let v = match d.child_by_field_name("value") {
                         Some(value) => {
                             let v = self.eval(value, env);
-                            if matches!(v, Val::List(_) | Val::Map(_)) {
+                            if non_html {
+                                // Keep a folded constant: branch conditions need it.
+                                v.degrade_to_safe()
+                            } else if matches!(v, Val::List(_) | Val::Map(_)) {
                                 // Aliasing a tracked collection: give up on both.
                                 self.escape(value, env);
                                 if value.kind() == "identifier" {
@@ -289,7 +567,49 @@ impl<'a> Interp<'a> {
                         }
                         None => Val::Safe,
                     };
-                    env.insert(self.text(name).to_string(), v);
+                    let name = self.text(name).to_string();
+                    // The declared type is a compile-time fact about every later
+                    // assignment to the name too; a redeclaration clears it.
+                    if non_html {
+                        env.insert(non_html_marker(&name), Val::Safe);
+                    } else {
+                        env.remove(&non_html_marker(&name));
+                    }
+                    // `Cookie c = new Cookie(a, b)` with constant-safe parts: remember it
+                    // for the `getName`/`getValue` rule (the object itself stays unproven,
+                    // so no other method of it is trusted).
+                    let own_cookie = self.html
+                        && d.child_by_field_name("value").is_some_and(|value| {
+                            value.kind() == "object_creation_expression"
+                                && value.child_by_field_name("body").is_none()
+                                && value.child_by_field_name("type").is_some_and(|t| {
+                                    self.text(t).rsplit('.').next() == Some("Cookie")
+                                })
+                                && value.child_by_field_name("arguments").is_some_and(|args| {
+                                    let mut c = args.walk();
+                                    let nodes: Vec<Node<'a>> =
+                                        args.named_children(&mut c).collect();
+                                    nodes.into_iter().all(|a| self.eval(a, env).is_safe())
+                                })
+                        });
+                    if own_cookie {
+                        env.insert(cookie_marker(&name), Val::Safe);
+                    } else {
+                        env.remove(&cookie_marker(&name));
+                    }
+                    // A fresh array without an initialiser is empty (safe) until a
+                    // call or an element write fills it.
+                    let is_array = self.html
+                        && node
+                            .child_by_field_name("type")
+                            .is_some_and(|t| self.text(t).contains('['))
+                        && !matches!(v, Val::List(_));
+                    if is_array {
+                        env.insert(array_marker(&name), Val::Safe);
+                    } else {
+                        env.remove(&array_marker(&name));
+                    }
+                    env.insert(name, v);
                 }
                 Flow::Next
             }
@@ -642,7 +962,13 @@ impl<'a> Interp<'a> {
             "true" => Val::Bool(true),
             "false" => Val::Bool(false),
             "null_literal" => Val::Null,
-            "identifier" => env.get(self.text(node)).cloned().unwrap_or(Val::Maybe),
+            "identifier" => match env.get(self.text(node)) {
+                Some(v) => v.clone(),
+                // A name that is not a local or parameter is only a constant
+                // when it resolves to a `static final` field (or an enum
+                // constant or static import); spelling alone proves nothing.
+                None => self.resolve_constant(node),
+            },
             "parenthesized_expression" => node
                 .named_child(0)
                 .map_or(Val::Maybe, |n| self.eval(n, env)),
@@ -678,8 +1004,12 @@ impl<'a> Interp<'a> {
                     Val::Bool(true) => self.eval(t, env),
                     Val::Bool(false) => self.eval(f, env),
                     _ => {
-                        let a = self.eval(t, env);
-                        let b = self.eval(f, env);
+                        // Each branch runs on its own copy: only one of them runs.
+                        let mut e1 = env.clone();
+                        let a = self.eval(t, &mut e1);
+                        let mut e2 = env.clone();
+                        let b = self.eval(f, &mut e2);
+                        *env = join_env(&e1, &e2);
                         join(&a, &b)
                     }
                 }
@@ -716,11 +1046,45 @@ impl<'a> Interp<'a> {
                         return Val::Safe;
                     }
                 }
-                // `Type.UPPER_SNAKE` is a compile-time constant by convention.
-                if field.is_some_and(is_constant_name)
-                    && obj.is_some_and(|o| o.kind() != "method_invocation")
-                {
-                    return Val::Safe;
+                if let (Some(o), Some(f)) = (obj, field) {
+                    // `this.NAME` is whatever the enclosing class declares.
+                    if o.kind() == "this" {
+                        if !is_constant_name(f) {
+                            return Val::Maybe;
+                        }
+                        return self.resolve_field(node, f, None).unwrap_or(Val::Maybe);
+                    }
+                    if !self.is_static_type_ref(o, env) {
+                        return Val::Maybe;
+                    }
+                    let text = self.text(o);
+                    let last = text.rsplit('.').next().unwrap_or("");
+                    // A class of this file declares what `Type.NAME` is: only a
+                    // `static final` field with a safe initialiser is a constant.
+                    if self.class_declared_in_file(last) {
+                        if !is_constant_name(f) {
+                            return Val::Maybe;
+                        }
+                        return self
+                            .resolve_field(node, f, Some(last))
+                            .unwrap_or(Val::Maybe);
+                    }
+                    // A class of the scanned project, declared in another file
+                    // (or a same-file interface, enum or record): its field is
+                    // read from the index when the class is unambiguous.
+                    if is_constant_name(f) {
+                        if let Some(v) = self.project_qualified(text, f) {
+                            return v;
+                        }
+                    }
+                    // A field of a class we cannot read may be a public static
+                    // that another file assigns request data to.
+                    if self.library_type(text) && !REQUEST_CONTEXT_TYPES.contains(&last) {
+                        return Val::Safe;
+                    }
+                    if TRUST_UNRESOLVED_PROJECT_HELPERS && is_constant_name(f) {
+                        return Val::Safe;
+                    }
                 }
                 Val::Maybe
             }
@@ -748,7 +1112,19 @@ impl<'a> Interp<'a> {
             ("||", Val::Bool(true)) => return Val::Bool(true),
             _ => {}
         }
-        let r = self.eval(rn, env);
+        // The right operand of `&&` / `||` runs only on some paths, so what it
+        // assigns must not replace the old value for the code that follows.
+        let right_always_runs =
+            matches!((op, &l), ("&&", Val::Bool(true)) | ("||", Val::Bool(false)))
+                || !matches!(op, "&&" | "||");
+        let r = if right_always_runs {
+            self.eval(rn, env)
+        } else {
+            let mut branch = env.clone();
+            let r = self.eval(rn, &mut branch);
+            *env = join_env(env, &branch);
+            r
+        };
         if let (Some(a), Some(b)) = (l.as_int(), r.as_int()) {
             let both_int = matches!(l, Val::Int(_)) || matches!(r, Val::Int(_));
             let folded = match op {
@@ -765,6 +1141,11 @@ impl<'a> Interp<'a> {
                 "!=" => Some(Val::Bool(a != b)),
                 _ => None,
             };
+            // Java ints wrap at 32 bits; a result outside that range is not folded.
+            let folded = folded.filter(|v| match v {
+                Val::Int(i) => i32::try_from(*i).is_ok(),
+                _ => true,
+            });
             if let Some(v) = folded {
                 // `'a' + 1` style char arithmetic stays an int.
                 let _ = both_int;
@@ -774,8 +1155,13 @@ impl<'a> Interp<'a> {
         match (op, &l, &r) {
             ("&&", Val::Bool(a), Val::Bool(b)) => return Val::Bool(*a && *b),
             ("||", Val::Bool(a), Val::Bool(b)) => return Val::Bool(*a || *b),
-            ("==", a, b) if a.is_const() && b.is_const() => return Val::Bool(a == b),
-            ("!=", a, b) if a.is_const() && b.is_const() => return Val::Bool(a != b),
+            // `==` on strings compares references, which constant folding cannot see.
+            ("==", a, b) if a.is_const() && b.is_const() && !is_str_pair(a, b) => {
+                return Val::Bool(a == b)
+            }
+            ("!=", a, b) if a.is_const() && b.is_const() && !is_str_pair(a, b) => {
+                return Val::Bool(a != b)
+            }
             ("+", Val::Str(a), b) | ("+", b, Val::Str(a)) if b.is_const() => {
                 let other = match b {
                     Val::Str(s) => s.clone(),
@@ -798,7 +1184,12 @@ impl<'a> Interp<'a> {
         } else if matches!(
             op,
             "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||" | "instanceof"
-        ) {
+        ) || (self.html
+            && matches!(
+                op,
+                "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | ">>>"
+            ))
+        {
             // A comparison yields a boolean, never the tainted operand.
             Val::Safe
         } else {
@@ -823,9 +1214,33 @@ impl<'a> Interp<'a> {
             rv = Val::Maybe;
         }
         if left.kind() != "identifier" {
+            // `buf[i] = value` puts the value into the array.
+            if self.html && left.kind() == "array_access" && !rv.is_safe() {
+                if let Some(arr) = left.child_by_field_name("array") {
+                    if arr.kind() == "identifier" {
+                        env.insert(self.text(arr).to_string(), Val::Maybe);
+                    }
+                }
+            }
             return rv;
         }
         let name = self.text(left).to_string();
+        env.remove(&cookie_marker(&name));
+        if env.contains_key(&non_html_marker(&name)) {
+            let nv = if op == "=" {
+                rv.degrade_to_safe()
+            } else {
+                Val::Safe
+            };
+            env.insert(name, nv.clone());
+            return nv;
+        }
+        // Only locals are tracked: a field can be changed by any call, so what
+        // was assigned to it here proves nothing about what a later read sees.
+        if let std::collections::hash_map::Entry::Vacant(slot) = env.entry(name.clone()) {
+            slot.insert(Val::Maybe);
+            return Val::Maybe;
+        }
         let nv = if op == "=" {
             rv
         } else {
@@ -859,8 +1274,13 @@ impl<'a> Interp<'a> {
     fn escape(&mut self, node: Node<'a>, env: &mut Env) {
         if node.kind() == "identifier" {
             let name = self.text(node);
-            if matches!(env.get(name), Some(Val::List(_) | Val::Map(_))) {
-                env.insert(name.to_string(), Val::Maybe);
+            let name = name.to_string();
+            if matches!(env.get(&name), Some(Val::List(_) | Val::Map(_)))
+                // An empty array handed to a call (`reader.read(buffer)`) is
+                // filled there.
+                || (self.html && env.contains_key(&array_marker(&name)))
+            {
+                env.insert(name, Val::Maybe);
             }
         }
     }
@@ -876,6 +1296,16 @@ impl<'a> Interp<'a> {
             .entry((node.start_byte(), node.end_byte()))
             .or_insert(true);
         *e = *e && safe;
+        let per_arg = self
+            .rec_args
+            .entry((node.start_byte(), node.end_byte()))
+            .or_insert_with(|| vec![true; args.len()]);
+        if per_arg.len() < args.len() {
+            per_arg.resize(args.len(), true);
+        }
+        for (slot, v) in per_arg.iter_mut().zip(args) {
+            *slot = *slot && v.is_safe();
+        }
     }
 
     fn eval_new(&mut self, node: Node<'a>, env: &mut Env) -> Val {
@@ -927,7 +1357,23 @@ impl<'a> Interp<'a> {
         self.record(node, &args);
         let all_safe = args.iter().all(Val::is_safe);
 
-        if self.html && HTML_ENCODERS.contains(&name) {
+        // A qualified call keeps the library-name trust only on a known encoder
+        // library (`HtmlUtils.htmlEscape(x)`); an unqualified or `this.` call to a
+        // method declared in this file, or a call on a project class, is judged
+        // by its body.
+        let own_call = obj_node.is_none_or(|o| self.text(o) == "this");
+        if self.html
+            && HTML_ENCODERS.contains(&name)
+            && !(own_call && self.method_declared_in_file(name))
+            && self.encoder_receiver_trusted(obj_node)
+        {
+            return Val::Safe;
+        }
+        // A project class's encoder-named static method is judged by its own body.
+        if let Some(v) = self.project_encoder_body(obj_node, name, &args, own_call) {
+            return v;
+        }
+        if self.html && self.returns_non_html(node, name, obj_node, &args, env) {
             return Val::Safe;
         }
 
@@ -957,24 +1403,442 @@ impl<'a> Interp<'a> {
             (Some(_), Some(o)) if is_static_value_call(self.text(o), name) && all_safe => {
                 return Val::Safe;
             }
+            // A call to a library or project helper that receives only constants
+            // (or values derived from constants) cannot hand back request data:
+            // nothing request-derived goes in. Calls that read from the outside
+            // world are excluded by name.
+            (Some(_), Some(o))
+                if all_safe
+                    && self.helper_is_trusted(name)
+                    && self.is_static_type_ref(o, env)
+                    && self.static_call_trusted(o) =>
+            {
+                return Val::Safe;
+            }
+            (Some(r), Some(o))
+                if all_safe
+                    && self.helper_is_trusted(name)
+                    && r.is_safe()
+                    && self.receiver_call_trusted(o) =>
+            {
+                return Val::Safe;
+            }
             _ => {}
         }
 
         // Same-file helper (unqualified, `this.` or `new LocalClass().`).
-        let local_receiver = match obj_node {
-            None => true,
-            Some(o) if o.kind() == "this" => true,
-            Some(o) if o.kind() == "object_creation_expression" => o
-                .child_by_field_name("type")
-                .is_some_and(|t| self.class_declared_in_file(self.text(t))),
-            _ => false,
-        };
-        if local_receiver && self.depth < MAX_DEPTH {
-            if let Some(m) = self.unique_method(name, args.len()) {
+        if self.depth < MAX_DEPTH {
+            let target = match obj_node {
+                None => self.unique_method_at(node, name, args.len()),
+                Some(o) if o.kind() == "this" => self.unique_method_at(node, name, args.len()),
+                // `new LocalClass().m()` dispatches on exactly that class.
+                Some(o) if o.kind() == "object_creation_expression" => o
+                    .child_by_field_name("type")
+                    .map(|t| self.text(t))
+                    .filter(|t| self.class_declared_in_file(t))
+                    .and_then(|t| self.unique_method_in(t, name, args.len())),
+                _ => None,
+            };
+            if let Some(m) = target {
                 return self.call_helper(m, args);
             }
         }
+        // `Helper.method(..)` where `Helper` is declared in this file: read its
+        // body instead of guessing.
+        if let Some(o) = obj_node {
+            if self.depth < MAX_DEPTH
+                && self.is_static_type_ref(o, env)
+                && self.class_declared_in_file(self.text(o))
+            {
+                if let Some(m) = self.unique_method_in(self.text(o), name, args.len()) {
+                    return self.call_helper(m, args);
+                }
+            }
+        }
         Val::Maybe
+    }
+
+    /// Value of an identifier that is not in the environment. Locals,
+    /// parameters, lambda, catch and loop variables all shadow fields, so a
+    /// name declared anywhere in the enclosing method is never a constant.
+    /// Otherwise the name must resolve to a field declared by an enclosing
+    /// class, or be statically imported by name; anything else is unknown.
+    fn resolve_constant(&mut self, node: Node<'a>) -> Val {
+        let name = self.text(node);
+        if !is_constant_name(name) || self.declared_in_method(node, name) {
+            return Val::Maybe;
+        }
+        if let Some(v) = self.resolve_field(node, name, None) {
+            return v;
+        }
+        if let Some(index) = self.index.clone() {
+            // A name imported from a scanned class is read from that class.
+            let named: Vec<String> = self.import_ctx().static_import_classes(name).to_vec();
+            let mut found = false;
+            let mut owners: Vec<String> = Vec::new();
+            for c in &named {
+                if let Some(class) = index.resolve_type(self.import_ctx(), c) {
+                    found = true;
+                    owners.extend(index.field_owners(&class, name));
+                }
+            }
+            if !found {
+                let wild: Vec<String> = self.import_ctx().static_on_demand_classes().to_vec();
+                for c in &wild {
+                    if let Some(class) = index.resolve_type(self.import_ctx(), c) {
+                        owners.extend(index.field_owners(&class, name));
+                    }
+                }
+                if owners.is_empty() {
+                    return self.library_static_import(name);
+                }
+            }
+            owners.sort();
+            owners.dedup();
+            return match owners.as_slice() {
+                [one] => self.project_field(&index, one, name),
+                _ => Val::Maybe,
+            };
+        }
+        self.library_static_import(name)
+    }
+
+    /// A name statically imported from a class that is not in the scanned
+    /// project is taken to be a library constant (see the audit table).
+    fn library_static_import(&self, name: &str) -> Val {
+        if self.statically_imported(name) {
+            Val::Safe
+        } else {
+            Val::Maybe
+        }
+    }
+
+    fn declared_in_method(&self, node: Node<'a>, name: &str) -> bool {
+        let mut cur = node;
+        let method = loop {
+            match cur.kind() {
+                "method_declaration" | "constructor_declaration" => break cur,
+                _ => match cur.parent() {
+                    Some(p) => cur = p,
+                    None => return false,
+                },
+            }
+        };
+        let mut found = false;
+        walk(method, &mut |n| {
+            if found {
+                return;
+            }
+            if let Some(p) = n.parent() {
+                if n.kind() == "identifier"
+                    && self.text(n) == name
+                    && (p.child_by_field_name("name") == Some(n)
+                        || matches!(
+                            p.kind(),
+                            "lambda_expression" | "inferred_parameters" | "spread_parameter"
+                        ))
+                {
+                    found = true;
+                }
+            }
+        });
+        found
+    }
+
+    /// Look `name` up in the field declarations of `class` (by name) or, with
+    /// `None`, of the classes enclosing `at`, innermost first. `Some(Safe)` for
+    /// a `static final` field with a safe initialiser, an interface field or an
+    /// enum constant; `Some(Maybe)` for any other declaration; `None` when no
+    /// such class declares it.
+    fn resolve_field(&mut self, at: Node<'a>, name: &str, class: Option<&str>) -> Option<Val> {
+        let mut scopes = Vec::new();
+        match class {
+            Some(ty) => walk(self.root, &mut |n| {
+                if matches!(
+                    n.kind(),
+                    "class_declaration" | "interface_declaration" | "enum_declaration"
+                ) && n
+                    .child_by_field_name("name")
+                    .is_some_and(|x| self.text(x) == ty)
+                {
+                    scopes.push(n);
+                }
+            }),
+            None => {
+                let mut cur = at.parent();
+                while let Some(n) = cur {
+                    if matches!(
+                        n.kind(),
+                        "class_declaration"
+                            | "interface_declaration"
+                            | "enum_declaration"
+                            | "record_declaration"
+                            | "object_creation_expression"
+                    ) {
+                        scopes.push(n);
+                    }
+                    cur = n.parent();
+                }
+            }
+        }
+        for scope in scopes {
+            let interface = scope.kind() == "interface_declaration";
+            let Some(body) = scope
+                .child_by_field_name("body")
+                .or_else(|| find_child(scope, "class_body"))
+            else {
+                continue;
+            };
+            let mut members = Vec::new();
+            let mut c = body.walk();
+            for m in body.named_children(&mut c) {
+                if m.kind() == "enum_body_declarations" {
+                    let mut c2 = m.walk();
+                    members.extend(m.named_children(&mut c2));
+                } else {
+                    members.push(m);
+                }
+            }
+            for m in members {
+                if m.kind() == "enum_constant"
+                    && m.child_by_field_name("name")
+                        .is_some_and(|x| self.text(x) == name)
+                {
+                    return Some(Val::Safe);
+                }
+                if !matches!(m.kind(), "field_declaration" | "constant_declaration") {
+                    continue;
+                }
+                let constant =
+                    interface || (has_modifier(m, &["static"]) && has_modifier(m, &["final"]));
+                let mut c3 = m.walk();
+                for d in m.children_by_field_name("declarator", &mut c3) {
+                    if d.child_by_field_name("name")
+                        .is_none_or(|x| self.text(x) != name)
+                    {
+                        continue;
+                    }
+                    if !constant || self.const_depth >= 4 {
+                        return Some(Val::Maybe);
+                    }
+                    let Some(init) = d.child_by_field_name("value") else {
+                        return Some(Val::Maybe);
+                    };
+                    self.const_depth += 1;
+                    let v = self.eval(init, &mut Env::new());
+                    self.const_depth -= 1;
+                    return Some(v.degrade());
+                }
+            }
+            // Not declared here: a field inherited from a scanned supertype.
+            if let Some(v) = self.inherited_in(scope, name) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn import_ctx(&self) -> &ImportCtx {
+        self.ctx
+            .get_or_init(|| ImportCtx::from_tree(self.root, self.src))
+    }
+
+    /// `Type.NAME` where `Type` is an unambiguous class of the scanned project.
+    /// `None` when it is not (the caller then treats the field as unknown or a
+    /// library constant).
+    fn project_qualified(&mut self, class_text: &str, name: &str) -> Option<Val> {
+        let index = self.index.clone()?;
+        let class = index.resolve_type(self.import_ctx(), class_text)?;
+        Some(self.project_field(&index, &class, name))
+    }
+
+    /// Fields `name` inherited by the type declaration `scope` from scanned
+    /// supertypes. `None` when no scanned supertype declares it.
+    fn inherited_in(&mut self, scope: Node<'a>, name: &str) -> Option<Val> {
+        let index = self.index.clone()?;
+        let mut owners: Vec<String> = Vec::new();
+        for t in java_index::super_types(scope, self.src) {
+            if let Some(class) = index.resolve_type(self.import_ctx(), &t) {
+                owners.extend(index.field_owners(&class, name));
+            }
+        }
+        owners.sort();
+        owners.dedup();
+        match owners.as_slice() {
+            [] => None,
+            [one] => Some(self.project_field(&index, one, name)),
+            _ => Some(Val::Maybe),
+        }
+    }
+
+    /// The value of field `name` of scanned class `class` (declared there or
+    /// inherited). A constant only if exactly one declaration is found, it is
+    /// `static final` (or an interface field or enum constant) of an immutable
+    /// value type, nothing in the project assigns that name, and its
+    /// initialiser is itself safe when read in the declaring file.
+    fn project_field(&mut self, index: &Arc<JavaProjectIndex>, class: &str, name: &str) -> Val {
+        let owners = index.field_owners(class, name);
+        let [owner] = owners.as_slice() else {
+            return Val::Maybe;
+        };
+        let Some(f) = index.field(owner, name) else {
+            return Val::Maybe;
+        };
+        if !f.constant || !f.value_type || index.is_assigned(name) {
+            return Val::Maybe;
+        }
+        if f.enum_constant {
+            return Val::Safe;
+        }
+        let Some((start, end)) = f.init else {
+            return Val::Maybe;
+        };
+        let field_key = format!("{owner}#{name}");
+        if self.const_depth >= 4 || self.const_stack.contains(&field_key) {
+            return Val::Maybe;
+        }
+        let top = self.const_stack.is_empty() && self.const_depth == 0;
+        let cache_key = format!("{field_key}|{}|{:?}", self.html, self.trusted_helpers);
+        if top {
+            if let Some(safe) = index.cached_result(&cache_key) {
+                return if safe { Val::Safe } else { Val::Maybe };
+            }
+        }
+        let Some(parsed) = index.class_file(owner).and_then(|file| index.load(file)) else {
+            return Val::Maybe;
+        };
+        let root = parsed.tree.root_node();
+        let Some(mut init) = root.descendant_for_byte_range(start, end) else {
+            return Val::Maybe;
+        };
+        while let Some(p) = init.parent() {
+            if p.start_byte() == start && p.end_byte() == end && p.kind() != "variable_declarator" {
+                init = p;
+            } else {
+                break;
+            }
+        }
+        let mut sub = Interp::new(&parsed.src, root, self.html, self.trusted_helpers.clone());
+        sub.index = Some(index.clone());
+        sub.const_depth = self.const_depth + 1;
+        sub.const_stack = self.const_stack.clone();
+        sub.const_stack.push(field_key);
+        let v = sub.eval(init, &mut Env::new()).degrade();
+        let v = if sub.aborted { Val::Maybe } else { v };
+        if top {
+            index.store_result(cache_key, v.is_safe());
+        }
+        v
+    }
+
+    fn statically_imported(&self, name: &str) -> bool {
+        let mut found = false;
+        let mut c = self.root.walk();
+        for n in self.root.named_children(&mut c) {
+            if n.kind() == "import_declaration" {
+                let t = self.text(n);
+                if t.contains("static")
+                    && t.trim_end_matches(';').trim().rsplit('.').next() == Some(name)
+                {
+                    found = true;
+                }
+            }
+        }
+        found
+    }
+
+    /// May a `Type.method(safe args)` call be assumed to return a safe value?
+    ///
+    /// Never for request, thread or security context holders, whose result does
+    /// not depend on the arguments. Never for a class declared in this file: its
+    /// body is interpreted instead (a helper that reads context then comes back
+    /// unknown). A type whose body is not available is trusted only if it is a
+    /// JDK or well-known library type, unless
+    /// [`TRUST_UNRESOLVED_PROJECT_HELPERS`] is set.
+    fn static_call_trusted(&self, receiver: Node<'a>) -> bool {
+        let text = self.text(receiver);
+        let last = text.rsplit('.').next().unwrap_or("");
+        if REQUEST_CONTEXT_TYPES.contains(&last) || self.class_declared_in_file(last) {
+            return false;
+        }
+        TRUST_UNRESOLVED_PROJECT_HELPERS || self.library_type(text)
+    }
+
+    /// Is `text` (`Type`, `pkg.Type`) a JDK or well-known library type, judged by
+    /// its qualifier, its import, or its membership in the JDK list?
+    fn library_type(&self, text: &str) -> bool {
+        let head = text.split('.').next().unwrap_or("");
+        if head.starts_with(|c: char| c.is_ascii_lowercase()) {
+            return LIBRARY_PREFIXES.iter().any(|p| text.starts_with(p));
+        }
+        let mut c = self.root.walk();
+        for n in self.root.named_children(&mut c) {
+            if n.kind() != "import_declaration" {
+                continue;
+            }
+            let t = self.text(n);
+            if t.contains("static") {
+                continue;
+            }
+            let path = t
+                .trim_start_matches("import")
+                .trim()
+                .trim_end_matches(';')
+                .trim();
+            if path.rsplit('.').next() == Some(head) {
+                return LIBRARY_PREFIXES.iter().any(|p| path.starts_with(p));
+            }
+        }
+        JDK_TYPES.contains(&head)
+    }
+
+    /// Same question for `value.method(safe args)` on a receiver already proven
+    /// safe: never when the chain starts at a request-context holder.
+    fn receiver_call_trusted(&self, receiver: Node<'a>) -> bool {
+        let mut cur = receiver;
+        loop {
+            match cur.kind() {
+                "method_invocation" => match cur.child_by_field_name("object") {
+                    Some(o) => cur = o,
+                    None => return true,
+                },
+                "field_access" | "scoped_identifier" => {
+                    let last = self.text(cur).rsplit('.').next().unwrap_or("");
+                    return !REQUEST_CONTEXT_TYPES.contains(&last);
+                }
+                _ => return !REQUEST_CONTEXT_TYPES.contains(&self.text(cur)),
+            }
+        }
+    }
+
+    fn helper_is_trusted(&self, name: &str) -> bool {
+        !READS_EXTERNAL_INPUT.contains(&name)
+            && !READS_REQUEST_CONTEXT.contains(&name)
+            && self
+                .trusted_helpers
+                .as_ref()
+                .is_some_and(|sources| !sources.iter().any(|s| s == name))
+    }
+
+    /// `Type.method(..)` / `pkg.Type.method(..)`: the receiver names a class, not
+    /// a variable in scope.
+    fn is_static_type_ref(&self, node: Node<'a>, env: &Env) -> bool {
+        if !matches!(
+            node.kind(),
+            "identifier" | "field_access" | "scoped_identifier"
+        ) {
+            return false;
+        }
+        let text = self.text(node);
+        let mut parts = text.split('.');
+        let first = parts.next().unwrap_or("");
+        let last = text.rsplit('.').next().unwrap_or("");
+        env.get(first).is_none()
+            && !is_constant_name(last)
+            && last.starts_with(|c: char| c.is_ascii_uppercase())
+            && text
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
     }
 
     fn collection_call(&mut self, var: &str, name: &str, args: Vec<Val>, env: &mut Env) -> Val {
@@ -1059,18 +1923,25 @@ impl<'a> Interp<'a> {
         found
     }
 
-    fn unique_method(&self, name: &str, arity: usize) -> Option<Node<'a>> {
+    fn unique_method_in(&self, class: &str, name: &str, arity: usize) -> Option<Node<'a>> {
         let mut hits = Vec::new();
         walk(self.root, &mut |n| {
-            if n.kind() == "method_declaration" {
-                if let (Some(nm), Some(ps)) = (
-                    n.child_by_field_name("name"),
-                    n.child_by_field_name("parameters"),
-                ) {
-                    if self.text(nm) == name && ps.named_child_count() == arity {
-                        hits.push(n);
+            if n.kind() == "class_declaration"
+                && n.child_by_field_name("name")
+                    .is_some_and(|x| self.text(x) == class)
+            {
+                walk(n, &mut |m| {
+                    if m.kind() == "method_declaration" {
+                        if let (Some(nm), Some(ps)) = (
+                            m.child_by_field_name("name"),
+                            m.child_by_field_name("parameters"),
+                        ) {
+                            if self.text(nm) == name && ps.named_child_count() == arity {
+                                hits.push(m);
+                            }
+                        }
                     }
-                }
+                });
             }
         });
         if hits.len() == 1 {
@@ -1078,6 +1949,50 @@ impl<'a> Interp<'a> {
         } else {
             None
         }
+    }
+
+    /// The method an unqualified or `this.` call resolves to: declared by the
+    /// innermost enclosing class that declares one of that name and arity, and
+    /// not overridable (private, static or final, or in a final class), since a
+    /// subclass elsewhere could otherwise substitute its own body.
+    fn unique_method_at(&self, call: Node<'a>, name: &str, arity: usize) -> Option<Node<'a>> {
+        let mut up = call.parent();
+        while let Some(scope) = up {
+            if matches!(
+                scope.kind(),
+                "class_declaration" | "enum_declaration" | "record_declaration"
+            ) {
+                let class_final = has_modifier(scope, &["final"]);
+                let body = scope.child_by_field_name("body");
+                let mut hits = Vec::new();
+                if let Some(body) = body {
+                    let mut c = body.walk();
+                    for m in body.named_children(&mut c) {
+                        if m.kind() != "method_declaration" {
+                            continue;
+                        }
+                        if let (Some(nm), Some(ps)) = (
+                            m.child_by_field_name("name"),
+                            m.child_by_field_name("parameters"),
+                        ) {
+                            if self.text(nm) == name && ps.named_child_count() == arity {
+                                hits.push(m);
+                            }
+                        }
+                    }
+                }
+                if !hits.is_empty() {
+                    if hits.len() != 1 {
+                        return None;
+                    }
+                    let m = hits[0];
+                    let fixed = class_final || has_modifier(m, &["private", "static", "final"]);
+                    return fixed.then_some(m);
+                }
+            }
+            up = scope.parent();
+        }
+        None
     }
 
     fn call_helper(&mut self, method: Node<'a>, args: Vec<Val>) -> Val {
@@ -1089,7 +2004,14 @@ impl<'a> Interp<'a> {
             let mut c = ps.walk();
             for (p, a) in ps.named_children(&mut c).zip(args) {
                 if let Some(n) = p.child_by_field_name("name") {
-                    callee.insert(self.text(n).to_string(), a);
+                    let name = self.text(n).to_string();
+                    let ty = p.child_by_field_name("type").map(|t| self.text(t));
+                    if self.html && ty.is_some_and(is_non_html_type) {
+                        callee.insert(non_html_marker(&name), Val::Safe);
+                        callee.insert(name, Val::Safe);
+                    } else {
+                        callee.insert(name, a);
+                    }
                 }
             }
         }
@@ -1113,6 +2035,16 @@ impl<'a> Interp<'a> {
     }
 }
 
+fn is_str_pair(a: &Val, b: &Val) -> bool {
+    matches!((a, b), (Val::Str(_), Val::Str(_)))
+}
+
+fn find_child<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
+    let mut c = node.walk();
+    let found = node.named_children(&mut c).find(|n| n.kind() == kind);
+    found
+}
+
 fn is_constant_name(name: &str) -> bool {
     name.len() > 1
         && name.starts_with(|c: char| c.is_ascii_uppercase())
@@ -1128,7 +2060,15 @@ fn idx_ok(i: &Val, len: usize) -> bool {
 fn is_value_type(base: &str) -> bool {
     matches!(
         base,
-        "String" | "StringBuilder" | "StringBuffer" | "Integer" | "Long" | "Object"
+        "String"
+            | "StringBuilder"
+            | "StringBuffer"
+            | "Integer"
+            | "Long"
+            | "Object"
+            | "File"
+            | "URI"
+            | "URL"
     )
 }
 
@@ -1138,6 +2078,11 @@ fn is_static_value_call(receiver: &str, name: &str) -> bool {
         ("String", "valueOf" | "format" | "join")
             | ("Integer", "toString" | "valueOf" | "parseInt")
             | ("Long", "toString" | "valueOf" | "parseLong")
+            | ("Double", "toString" | "valueOf" | "parseDouble")
+            | ("Float", "toString" | "valueOf" | "parseFloat")
+            | ("Short", "toString" | "valueOf" | "parseShort")
+            | ("Byte", "toString" | "valueOf" | "parseByte")
+            | ("Boolean", "toString" | "valueOf" | "parseBoolean")
             | ("Math", _)
     )
 }
@@ -1162,108 +2107,4 @@ fn walk<'t>(node: Node<'t>, f: &mut impl FnMut(Node<'t>)) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tree_sitter::Parser;
-
-    /// Parse `body` as a class and report whether the `sink(...)` call is safe.
-    fn safe(src: &str, html: bool) -> bool {
-        let mut p = Parser::new();
-        p.set_language(&tree_sitter_java::LANGUAGE.into()).unwrap();
-        let tree = p.parse(src, None).unwrap();
-        let mut found = None;
-        walk(tree.root_node(), &mut |n| {
-            if n.kind() == "method_invocation"
-                && n.child_by_field_name("name")
-                    .is_some_and(|x| &src[x.byte_range()] == "sink")
-            {
-                found = Some(n);
-            }
-        });
-        sink_args_safe(found.expect("sink call"), src, html)
-    }
-
-    fn method(body: &str) -> String {
-        format!("class T {{ void m(HttpServletRequest req) {{ String param = req.getParameter(\"x\"); {body} }} }}")
-    }
-
-    #[test]
-    fn constant_condition_ternary() {
-        let tp = method(
-            "int num = 106; String bar = (7 * 18) + num > 200 ? param : \"safe\"; sink(bar);",
-        );
-        let ok = method(
-            "int num = 106; String bar = (7 * 18) + num > 200 ? \"safe\" : param; sink(bar);",
-        );
-        assert!(!safe(&tp, false));
-        assert!(safe(&ok, false));
-    }
-
-    #[test]
-    fn constant_condition_if() {
-        let tp = method("int n = 86; String bar; if ((7 * 42) - n > 200) bar = param; else bar = \"x\"; sink(bar);");
-        let ok = method("int n = 86; String bar; if ((7 * 42) - n > 200) bar = \"x\"; else bar = param; sink(bar);");
-        assert!(!safe(&tp, false));
-        assert!(safe(&ok, false));
-    }
-
-    #[test]
-    fn unknown_condition_joins_branches() {
-        let src = method("String bar = \"a\"; if (param.length() > 3) { bar = param; } sink(bar);");
-        assert!(!safe(&src, false));
-    }
-
-    #[test]
-    fn reassignment_and_sanitiser() {
-        let tp = method("String bar = \"ok\"; bar = param; sink(bar);");
-        let ok = method("String bar = param; bar = \"ok\"; sink(bar);");
-        assert!(!safe(&tp, false));
-        assert!(safe(&ok, false));
-        let enc = method("String bar = Encode.forHtml(param); sink(bar);");
-        assert!(safe(&enc, true));
-        assert!(!safe(&enc, false));
-    }
-
-    #[test]
-    fn list_element_selection() {
-        let tp = method("java.util.List<String> l = new java.util.ArrayList<String>(); l.add(\"safe\"); l.add(param); l.add(\"more\"); l.remove(0); String bar = l.get(0); sink(bar);");
-        let ok = method("java.util.List<String> l = new java.util.ArrayList<String>(); l.add(\"safe\"); l.add(param); l.add(\"more\"); l.remove(0); String bar = l.get(1); sink(bar);");
-        assert!(!safe(&tp, false));
-        assert!(safe(&ok, false));
-    }
-
-    #[test]
-    fn map_element_selection() {
-        let tp = method("java.util.HashMap<String, Object> m = new java.util.HashMap<String, Object>(); m.put(\"a\", \"x\"); m.put(\"b\", param); String bar = (String) m.get(\"b\"); sink(bar);");
-        let ok = method("java.util.HashMap<String, Object> m = new java.util.HashMap<String, Object>(); m.put(\"a\", \"x\"); m.put(\"b\", param); String bar = (String) m.get(\"a\"); sink(bar);");
-        let removed = method("java.util.HashMap<String, Object> m = new java.util.HashMap<String, Object>(); m.put(\"b\", param); m.remove(\"b\"); String bar = (String) m.get(\"b\"); sink(bar);");
-        assert!(!safe(&tp, false));
-        assert!(safe(&ok, false));
-        assert!(safe(&removed, false));
-    }
-
-    #[test]
-    fn switch_selects_constant() {
-        let head = "String guess = \"ABC\"; char t = guess.charAt(1); String bar;";
-        let tp = method(&format!("{head} switch (t) {{ case 'A': bar = \"a\"; break; case 'B': bar = param; break; default: bar = \"d\"; }} sink(bar);"));
-        let ok = method(&format!("{head} switch (t) {{ case 'A': bar = param; break; case 'B': bar = \"b\"; break; default: bar = param; }} sink(bar);"));
-        let unknown = method("String bar; switch (param) { case \"A\": bar = \"a\"; break; default: bar = param; } sink(bar);");
-        assert!(!safe(&tp, false));
-        assert!(safe(&ok, false));
-        assert!(!safe(&unknown, false));
-    }
-
-    #[test]
-    fn same_file_helper_is_interpreted() {
-        let tp = "class T { void m(HttpServletRequest req) { String param = req.getParameter(\"x\"); String bar = new Test().f(param); sink(bar); } private class Test { public String f(String p) { String b = \"x\"; b = p; return b; } } }";
-        let ok = "class T { void m(HttpServletRequest req) { String param = req.getParameter(\"x\"); String bar = new Test().f(param); sink(bar); } private class Test { public String f(String p) { String b = p; b = \"x\"; return b; } } }";
-        assert!(!safe(tp, false));
-        assert!(safe(ok, false));
-    }
-
-    #[test]
-    fn unknown_values_are_not_safe() {
-        assert!(!safe("class T { void m() { sink(field); } }", false));
-        assert!(!safe("class T { void m() { sink(other()); } }", false));
-    }
-}
+mod tests;

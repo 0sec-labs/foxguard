@@ -31,10 +31,12 @@ is deliberately small enough for local and scheduled CI runs:
 | echo | Go | `.` excluding `*_test.go` | Production framework code with Go rules |
 | juice-shop | JavaScript | `routes` | Intentionally vulnerable route handlers |
 | owasp-benchmark-java | Java | `src/main/java/.../helpers` | Small reviewable Java slice (Benchmark support code, not the generated test cases) |
+| groovy-ci-samples | Groovy | `samples/groovy-ci` (in-repo, listed in `LOCAL_SAMPLES` in `precision.py`) | Original Jenkinsfile/Gradle/shared-library samples; no third-party code, so it is a regression baseline, not a production-noise measurement |
 
-The current blessed snapshot covers 50 findings: 16 true positives,
-34 false positives, and 0 unsure labels. Reviewed precision is 32.0%;
-reviewed noise is 68.0%. The Java slice contributes 14 reviewed false
+The current blessed snapshot covers 52 findings: 21 true positives,
+31 false positives, and 0 unsure labels. Reviewed precision is 40.4%;
+reviewed noise is 59.6%. The 5 Groovy findings are all true positives on
+hand-written samples, which lifts the aggregate without measuring real-world Groovy noise. The Java slice contributes 11 reviewed false
 positives and no true positives, so it is a noise backlog, not a recall signal. Treat this as a regression baseline and backlog map,
 not as a global precision claim.
 

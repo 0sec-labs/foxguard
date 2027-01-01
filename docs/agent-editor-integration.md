@@ -167,6 +167,61 @@ let response = execute_adapter_request(request);
 Non-Rust integrations should prefer the binary contract until they need deeper
 embedding.
 
+## Language Server
+
+`foxguard lsp` is a Language Server Protocol server over stdin/stdout. Any
+editor with an LSP client can use it without a foxguard-specific extension.
+`foxguard-lsp` is the same server as a separate binary, for clients that want a
+single executable name. It runs offline and never contacts a network service.
+
+| LSP feature | What foxguard does | Contract mapping |
+| --- | --- | --- |
+| `textDocument/didOpen`, `didSave` | Scans the file on disk and publishes diagnostics with source `foxguard` and the rule id as the code. | `scan-file` |
+| `textDocument/codeAction` | Offers a `quickfix` that inserts `foxguard: ignore[<rule>]` in a comment above the finding, with the line's indentation. | `suppress` with `suppression: "inline"` |
+| `textDocument/hover` | Explains the finding under the cursor: rule, severity, CWE, source and sink lines when the rule tracks dataflow, and any fix hint. | `explain` |
+| `textDocument/didClose` | Clears the file's diagnostics. | none |
+
+Severity maps to Error for critical and high, Warning for medium, and
+Information for low. Positions follow LSP: 0-based lines and UTF-16 columns.
+
+Settings go in `initializationOptions`:
+
+| Option | Meaning |
+| --- | --- |
+| `severity` | Minimum severity to report: `low`, `medium` (default), `high` or `critical`. |
+| `config` | Optional `.foxguard.yml` path, relative to the workspace root. |
+
+The server scans saved files only. Unsaved edits are not scanned, and
+diagnostics refresh on the next save. A scan error is sent as a
+`window/logMessage` warning and leaves the previous diagnostics in place, so a
+failed scan never looks clean.
+
+Neovim example:
+
+```lua
+vim.lsp.config("foxguard", {
+  cmd = { "foxguard", "lsp" },
+  filetypes = { "python", "javascript", "typescript", "go", "java", "ruby", "rust", "php" },
+  root_markers = { ".foxguard.yml", ".git" },
+  init_options = { severity = "medium" },
+})
+vim.lsp.enable("foxguard")
+```
+
+Helix example (`languages.toml`):
+
+```toml
+[language-server.foxguard]
+command = "foxguard"
+args = ["lsp"]
+
+[[language]]
+name = "python"
+language-servers = ["pylsp", "foxguard"]
+```
+
+A thin VS Code client extension that starts `foxguard lsp` is a follow-up.
+
 ## Existing Host Mapping
 
 | Host surface | Current behavior | Shared contract mapping |
@@ -219,9 +274,9 @@ Host mapping:
 ## Implementation Boundaries
 
 - Claude Code-specific hook payloads, slash-command names, and marketplace copy
-  stay under `plugins/claude-code/`.
+  stay in the plugin, which is no longer part of this repository.
 - VS Code-specific diagnostics, decorations, and extension packaging stay in the
-  VS Code extension surface.
+  extension, which is no longer part of this repository.
 - Shared behavior belongs in docs and small reusable scripts only when two or more
   integrations need the same implementation.
 - New target integrations should get separate issues once their host payload,

@@ -72,6 +72,7 @@ public class Vulnerable {
     void xss(String userInput, HttpServletResponse response) throws Exception {
         response.getWriter().write(userInput);
         response.getWriter().println(userInput);
+        PrintWriter out = response.getWriter();
         out.write(userInput);
         out.println(userInput);
         PrintWriter pw = response.getWriter();

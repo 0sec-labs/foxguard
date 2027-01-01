@@ -1,7 +1,8 @@
 use crate::{Finding, Severity};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::OnceLock;
 
 /// Encode a file path as a URI suitable for SARIF `artifactLocation.uri`.
 /// Normalizes backslashes to forward slashes and percent-encodes characters
@@ -60,6 +61,21 @@ struct RuleMetadata {
     tags: BTreeSet<String>,
 }
 
+/// Rule id -> generic description for every built-in rule (native and the
+/// bundled YAML packs). Rules loaded from `--rules` are not listed and fall back
+/// to their first finding's message.
+fn builtin_rule_descriptions() -> &'static HashMap<String, String> {
+    static DESCRIPTIONS: OnceLock<HashMap<String, String>> = OnceLock::new();
+    DESCRIPTIONS.get_or_init(|| {
+        crate::rules::RuleRegistry::new()
+            .all_rules()
+            .iter()
+            .filter(|rule| !rule.description().trim().is_empty())
+            .map(|rule| (rule.id().to_string(), rule.description().to_string()))
+            .collect()
+    })
+}
+
 fn collect_rules(findings: &[Finding]) -> (Vec<serde_json::Value>, BTreeMap<String, usize>) {
     let mut by_id: BTreeMap<String, RuleMetadata> = BTreeMap::new();
 
@@ -68,7 +84,13 @@ fn collect_rules(findings: &[Finding]) -> (Vec<serde_json::Value>, BTreeMap<Stri
             .entry(finding.rule_id.clone())
             .or_insert_with(|| RuleMetadata {
                 severity: finding.severity,
-                description: finding.description.clone(),
+                // Consumers show `shortDescription` as the rule title, so use
+                // the rule's own description, not the first result's message
+                // (which names one source, sink or variable).
+                description: builtin_rule_descriptions()
+                    .get(&finding.rule_id)
+                    .cloned()
+                    .unwrap_or_else(|| finding.description.clone()),
                 tags: BTreeSet::new(),
             });
 
@@ -349,13 +371,6 @@ pub fn build_sarif(findings: &[Finding]) -> serde_json::Value {
     });
 
     sarif
-}
-
-pub fn print_sarif(findings: &[Finding]) {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&build_sarif(findings)).expect("Failed to serialize SARIF")
-    );
 }
 
 #[cfg(test)]

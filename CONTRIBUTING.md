@@ -1,9 +1,8 @@
 # Contributing to foxguard
 
-> **Development of foxguard moved to [0security](https://github.com/0sec-labs/0security).** The source is `crates/foxguard` there, and that repository is the one place where code, rules, tests, issues, pull requests and releases are handled. Please do not open pull requests or issues here: open them at https://github.com/0sec-labs/0security instead. This repository still hosts what 0security does not have yet: the GitHub App, the GitHub Action, the pre-commit hook, the VS Code extension, the editor plugins, the website and the packaging and release workflows of the standalone crates.io, npm and PyPI packages. Its copy of the scanner source (`src/`, `rules/`, `tests/`) is no longer the source of truth and is behind the one in 0security.
+This repository is the home of foxguard: code, rules, tests, issues, pull requests and releases are handled here. [0security](https://github.com/0sec-labs/0security) consumes pinned `foxguard-vX.Y.Z` releases from this repository and does not build the scanner itself, so scanner changes land here first and reach 0security when its pin is bumped.
 
-
-> Status: 2026-09-14. Living document.
+> Status: 2026-12-20. Living document.
 
 ## Adding a rule
 
@@ -17,7 +16,7 @@ Each language has its own rule file in `src/rules/`. To add a new rule:
 
 The `impl_rule!` macro (defined in `src/rules/mod.rs`) eliminates boilerplate — each rule is a one-liner for metadata plus the check logic. Look at any existing rule in `src/rules/go.rs` for the pattern.
 
-The Rust registry is the single source of truth for rule metadata. The `Rule Inventory` CI job exercises native registration and filtering; rule behavior is covered by the Rust and fixture suites. There is no website catalog to regenerate.
+The Rust registry is the single source of truth for rule metadata. The `rust` CI job (`cargo test`) exercises native registration and filtering; rule behavior is covered by the Rust and fixture suites. There is no website catalog to regenerate.
 
 ### Rust vs YAML rule packs
 
@@ -39,12 +38,19 @@ Add a Rust rule (per the steps above) when the detection needs cross-file taint,
 
 ## Development
 
+The compiler is pinned in `rust-toolchain.toml`; `scripts/ensure-rust.sh` installs it.
+
 ```sh
-cargo build              # build
-cargo test               # run tests
-cargo clippy -- -D warnings  # lint
-cargo fmt                # format
+cargo build --locked                                          # build
+cargo test --locked                                           # run tests (a targeted --test <name> subset is fine locally)
+cargo clippy --locked --all-targets --all-features -- -D warnings   # lint, including the github-app feature
+cargo fmt --all                                               # format
 ```
+
+CI (`.github/workflows/ci.yml`) runs the full suite, the Semgrep parity suites, the
+benchmark metadata checks, the OWASP Benchmark precision guard and a glibc 2.28
+baseline build on Linux; `foxguard-macos.yml` runs Clippy and tests on macOS as an
+advisory check.
 
 ### Tooling safety regressions
 
@@ -113,7 +119,18 @@ benchmarks/       # Benchmark suite
 
 ## Releasing
 
-Prepare releases on a dedicated branch after writing the versioned release notes:
+There are two release lines:
+
+- **`foxguard-vX.Y.Z`: the binaries 0security pins.** Bump `version` in `Cargo.toml`
+  and `Cargo.lock` on `main`, then run the `Foxguard: Release` workflow
+  (`.github/workflows/foxguard-release.yml`) by hand with tag `foxguard-v<version>`.
+  It is a dry run by default; turn `dry_run` off to publish four platform binaries,
+  `checksums.txt`, a keyless signature and build-provenance attestations. 0security
+  then copies `checksums.txt` into its `deploy/foxguard.pin`. These tags never match
+  `v*`, so they do not trigger the package release below.
+- **`vX.Y.Z`: the standalone packages** (npm, PyPI, crates.io, VS Code, GitHub App image).
+
+Prepare `vX.Y.Z` releases on a dedicated branch after writing the versioned release notes:
 
 ```sh
 ./scripts/release.sh 0.14.0

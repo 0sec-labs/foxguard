@@ -5,7 +5,7 @@ name: Parity Nightly
 # beyond DRIFT_THRESHOLD_PP percentage points against benchmarks/parity/expected.json.
 #
 # The pinned Semgrep version is derived from .github/workflows/ci.yml so there is a
-# single source of truth (search for `pip install semgrep==` in that file).
+# single source of truth (the `SEMGREP_VERSION` env of the `rust` job in that file).
 
 on:
   schedule:
@@ -28,7 +28,7 @@ jobs:
       run_date: ${{ steps.meta.outputs.run_date }}
       artifact_name: ${{ steps.meta.outputs.artifact_name }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Compute run metadata
         id: meta
@@ -39,38 +39,39 @@ jobs:
 
       - name: Extract pinned Semgrep version from ci.yml
         id: semgrep_version
-        # Single source of truth: ci.yml's `pip install semgrep==X.Y.Z` line is the
+        # Single source of truth: ci.yml's `SEMGREP_VERSION: "X.Y.Z"` line is the
         # authoritative pin. Failing loudly if the line moves keeps us honest.
         run: |
           ci_file=".github/workflows/ci.yml"
-          version=$(grep -oE 'semgrep==[0-9]+\.[0-9]+\.[0-9]+' "$ci_file" | head -1 | sed 's/semgrep==//')
+          version=$(grep -oE 'SEMGREP_VERSION: "[0-9]+\.[0-9]+\.[0-9]+"' "$ci_file" | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
           if [ -z "$version" ]; then
-            echo "::error::could not find 'pip install semgrep==X.Y.Z' in $ci_file"
+            echo "::error::could not find SEMGREP_VERSION in $ci_file"
             exit 1
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "Pinned Semgrep version: ${version}"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install the pinned Rust toolchain
+        run: bash scripts/ensure-rust.sh
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6
         with:
           python-version: "3.12"
 
       - name: Cache cargo build artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-parity-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-parity-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-parity-
             ${{ runner.os }}-cargo-build-
 
       - name: Cache parity corpus clones
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
         with:
           path: benchmarks/parity/clones
           key: parity-clones-${{ hashFiles('benchmarks/parity/repos.toml') }}
@@ -81,7 +82,7 @@ jobs:
         run: pip install "semgrep==${{ steps.semgrep_version.outputs.version }}"
 
       - name: Build foxguard (release)
-        run: cargo build --release
+        run: cargo build --release --locked --bin foxguard
 
       - name: Run parity harness
         env:
@@ -89,7 +90,7 @@ jobs:
         run: ./benchmarks/parity/run.sh
 
       - name: Upload parity report artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.meta.outputs.artifact_name }}
           path: benchmarks/parity/results/
@@ -101,14 +102,14 @@ jobs:
     needs: parity
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6
         with:
           python-version: "3.12"
 
       - name: Download parity artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.parity.outputs.artifact_name }}
           path: benchmarks/parity/results/

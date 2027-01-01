@@ -736,7 +736,7 @@ fn find_regex_constraints(
 /// `focus` group's byte span when present.
 fn collect_named(
     re: &Regex,
-    caps: &fancy_regex::Captures<'_>,
+    caps: &fancy_regex::Captures<'_, str>,
     focus: Option<&str>,
     captures: &mut HashMap<String, String>,
     focus_span: &mut Option<(usize, usize)>,

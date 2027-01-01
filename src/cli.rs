@@ -481,6 +481,22 @@ pub struct DiffArgs {
     #[arg(long, default_value_t = false)]
     pub no_builtins: bool,
 
+    /// Compare only the files staged in the index against <TARGET>. The
+    /// staged paths pick the files; their current content is read from the
+    /// working tree (a notice lists staged files that also have unstaged edits).
+    #[arg(long, default_value_t = false, conflicts_with = "changed_files_from")]
+    pub staged: bool,
+
+    /// Restrict the diff to exactly the paths listed in <FILE> (or `-` for
+    /// stdin), NUL or newline separated and relative to the scanned path.
+    /// Both sides scan only those files, so the run is fast. Entries that do
+    /// not exist, use `..`, or resolve outside the scanned path (including
+    /// through symlinks) are reported and skipped. An empty list yields no
+    /// findings. Replaces the default "files changed since <TARGET>" set;
+    /// <TARGET> is still the base the files are compared against.
+    #[arg(long = "changed-files-from", value_name = "FILE")]
+    pub changed_files_from: Option<String>,
+
     /// Write machine-readable output to a file instead of stdout
     #[arg(long)]
     pub output: Option<String>,
@@ -863,9 +879,42 @@ pub enum Command {
     /// Report migration readiness for an imported Semgrep rule pack
     #[command(name = "semgrep-readiness")]
     SemgrepReadiness(SemgrepReadinessArgs),
+    /// Export symbols, call edges, HTTP routes and sink calls as JSON (schema version 1)
+    Graph(GraphArgs),
+    /// Run a Language Server Protocol server on stdin/stdout for editor diagnostics and quick fixes
+    Lsp,
     /// Internal machine-facing helpers used by editor integrations.
     #[command(hide = true, name = "internal")]
     Internal(InternalArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct GraphArgs {
+    /// Folder to index
+    #[arg(default_value = ".")]
+    pub path: String,
+
+    /// Also mark each route with `missingGuard` (reaches a data sink with no auth signal on the route or its call tree)
+    #[arg(long, default_value_t = false)]
+    pub missing_guard: bool,
+
+    /// Write JSON output to a file instead of stdout
+    #[arg(long)]
+    pub output: Option<String>,
+
+    /// Fill `taintSummaries` with Java per-method taint summaries (slower on large trees)
+    #[arg(long, default_value_t = false)]
+    pub taint_summaries: bool,
+
+    /// Resolve calls by name and declared receiver type only (the first version's behavior), to
+    /// compare against the type-aware resolver
+    #[arg(long, default_value_t = false, hide = true)]
+    pub legacy_resolution: bool,
+
+    /// Per-file time budget in seconds; 0 disables (default: 120). A file over it is skipped and
+    /// the graph is marked `truncated`.
+    #[arg(long, default_value_t = crate::engine::budget::DEFAULT_FILE_TIMEOUT_SECS)]
+    pub file_timeout: u64,
 }
 
 #[derive(Parser, Debug)]

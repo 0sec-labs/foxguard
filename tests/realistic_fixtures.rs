@@ -184,8 +184,9 @@ fn realistic_hono_app() {
 fn realistic_java_spring_controller() {
     assert_fixture(
         "java_spring_controller.java",
-        4,
+        5,
         &[
+            ("java/no-sql-injection", 1),
             ("java/taint-command-injection", 1),
             ("java/taint-sql-injection", 1),
             ("java/taint-ssrf", 1),

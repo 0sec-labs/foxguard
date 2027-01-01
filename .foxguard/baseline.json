@@ -74,12 +74,6 @@
       "line": 386
     },
     {
-      "fingerprint": "b8eb10230d96cb7f52990ea1a76ec3869b2052297be24190c0afd507b76bb741",
-      "rule_id": "rs/no-path-traversal",
-      "file": "examples/taint_diag.rs",
-      "line": 74
-    },
-    {
       "fingerprint": "3601d07229fb6207c7c995cdf6a09b45835040822f50c75516acafc6123deac3",
       "rule_id": "rs/no-path-traversal",
       "file": "src/app.rs",
@@ -4884,12 +4878,6 @@
       "rule_id": "rs/no-path-traversal",
       "file": "tests/kernel_dirty_frag.rs",
       "line": 302
-    },
-    {
-      "fingerprint": "7cef49e361e76d83ebbcabae09d7d75df13b85823dad9cd6bed24a5357c4c0bf",
-      "rule_id": "rs/no-path-traversal",
-      "file": "tests/rule_inventory.rs",
-      "line": 14
     },
     {
       "fingerprint": "eb64644a1982006d51728bd3e9478fc03d521c8ac7c3312a5b69b73da398415a",

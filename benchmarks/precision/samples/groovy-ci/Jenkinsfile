@@ -1,0 +1,37 @@
+// Original sample written for the foxguard precision corpus.
+pipeline {
+    agent any
+    parameters {
+        string(name: 'BRANCH', defaultValue: 'main', description: 'Branch to build')
+        string(name: 'TARGET_ENV', defaultValue: 'staging', description: 'Deploy target')
+    }
+    environment {
+        REGISTRY = 'registry.example.internal'
+    }
+    stages {
+        stage('Checkout') {
+            steps {
+                sh 'git checkout origin/main'
+            }
+        }
+        stage('Build') {
+            steps {
+                sh "./gradlew build -Pbranch=${params.BRANCH}"
+            }
+        }
+        stage('Package') {
+            steps {
+                sh "docker build -t ${env.REGISTRY}/app:${env.BUILD_NUMBER} ."
+            }
+        }
+        stage('Deploy') {
+            steps {
+                sh "./deploy.sh ${params.TARGET_ENV}"
+                script {
+                    def tag = params.BRANCH
+                    sh("echo deploying ${tag}")
+                }
+            }
+        }
+    }
+}

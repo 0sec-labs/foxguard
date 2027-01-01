@@ -146,4 +146,4 @@ The full plugin (this directory) is the right choice if you want the proactive P
 
 ## License
 
-MIT OR Apache-2.0 — same as foxguard.
+Apache-2.0 — same as foxguard.

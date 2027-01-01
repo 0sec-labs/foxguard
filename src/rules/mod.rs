@@ -14,9 +14,20 @@ pub mod go;
 pub mod go_taint;
 pub mod groovy;
 pub mod java;
+pub mod java_deser;
 pub mod java_flow;
+pub mod java_hardening;
+pub mod java_index;
+pub mod java_pathguard;
+pub mod java_primitives;
+pub mod java_scope;
+pub mod java_sink_args;
+pub(crate) mod java_sql_text;
 pub mod java_taint;
+#[cfg(test)]
+mod java_xxe_tests;
 pub mod javascript;
+pub mod javascript_precision;
 pub mod javascript_taint;
 pub mod kotlin;
 pub mod kotlin_taint;
@@ -40,6 +51,7 @@ pub mod solidity_taint;
 pub mod swift;
 pub mod swift_taint;
 pub mod taint_engine;
+pub mod templates;
 
 use crate::{Finding, Language, Severity};
 use std::path::Path;
@@ -159,6 +171,36 @@ macro_rules! impl_rule {
             fn cwe(&self) -> Option<&str> { $cwe }
             fn description(&self) -> &str { $desc }
             fn language(&self) -> $crate::Language { $lang }
+            fn check(&self, $src: &str, $tree: &tree_sitter::Tree) -> Vec<$crate::Finding> {
+                let $self_ = self;
+                $($check_body)*
+            }
+        }
+    };
+
+    // ── Variant 1e: check only, with an applies_to_path predicate ────────
+    //
+    // For rules that do not hold in some kinds of file, e.g. a server-side
+    // SSRF rule in JavaScript the application serves to browsers.
+    (
+        $struct:ty,
+        id = $id:expr,
+        severity = $sev:expr,
+        cwe = $cwe:expr,
+        description = $desc:expr,
+        language = $lang:expr,
+        applies_to_path = $applies:expr,
+        fn check($self_:ident, $src:ident, $tree:ident) { $($check_body:tt)* }
+    ) => {
+        impl $crate::rules::Rule for $struct {
+            fn id(&self) -> &str { $id }
+            fn severity(&self) -> $crate::Severity { $sev }
+            fn cwe(&self) -> Option<&str> { $cwe }
+            fn description(&self) -> &str { $desc }
+            fn language(&self) -> $crate::Language { $lang }
+            fn applies_to_path(&self, path: &std::path::Path) -> bool {
+                ($applies)(path)
+            }
             fn check(&self, $src: &str, $tree: &tree_sitter::Tree) -> Vec<$crate::Finding> {
                 let $self_ = self;
                 $($check_body)*
@@ -419,7 +461,7 @@ pub trait Rule: Send + Sync {
     /// Apply per-rule options from config. Rules that support tuning override
     /// this to parse their options from the YAML value. Returns an error
     /// message if the options are invalid.
-    fn configure(&mut self, _opts: &serde_yaml_ng::Value) -> Result<(), String> {
+    fn configure(&mut self, _opts: &yaml_serde::Value) -> Result<(), String> {
         Ok(())
     }
 
@@ -599,10 +641,15 @@ impl RuleRegistry {
                 java::NoUnsafeDeserialization,
                 java::NoSsrf,
                 java::NoPathTraversal,
-                java::NoWeakCrypto,
+                java_primitives::WeakCipher,
+                java_primitives::WeakHash,
+                java_primitives::CookieMissingSecure,
+                java_primitives::WeakRandom,
                 java::PqVulnerableCrypto,
                 java::NoHardcodedSecret,
                 java::NoXxe,
+                java_hardening::JaxbUnmarshalXxe,
+                java_deser::InsecureDeserializerConfig,
                 java::SpringCsrfDisabled,
                 java::SpringCorsPermissive,
                 java::NoXss,
@@ -610,6 +657,18 @@ impl RuleRegistry {
                 java::TaintCommandInjection,
                 java::TaintSsrf,
                 java::TaintUnsafeDeserialization,
+                java::TaintTrustBoundary,
+                java::TaintPathTraversal,
+                java::TaintLdapInjection,
+                java::TaintXpathInjection,
+                java::TaintArgumentInjection,
+                // expression-language, JNDI and log injection (issue #642)
+                java::TaintExpressionLanguageInjection,
+                java::TaintJndiInjection,
+                java::TaintLogInjection,
+                java::TaintXxe,
+                java::TaintXss,
+                java::TaintOpenRedirect,
             ]
         );
         registry.register_opt_in(Box::new(java::HardcodedCryptoAlgorithm));
@@ -714,6 +773,8 @@ impl RuleRegistry {
                 kotlin::TaintSsrf,
             ]
         );
+
+        templates::register(&mut registry);
 
         register_rules!(
             registry,
@@ -919,7 +980,7 @@ impl RuleRegistry {
     /// and returns errors for invalid option values.
     pub fn configure_rules(
         &mut self,
-        rule_options: &std::collections::HashMap<String, serde_yaml_ng::Value>,
+        rule_options: &std::collections::HashMap<String, yaml_serde::Value>,
     ) -> Result<Vec<String>, String> {
         let mut warnings = Vec::new();
         for (rule_id, opts) in rule_options {
@@ -1130,11 +1191,6 @@ fn builtin_taint_specs_for_language(language: Language) -> Vec<RegistryTaintSpec
 mod tests {
     use super::*;
 
-    #[allow(dead_code)]
-    fn rule_ids(registry: &RuleRegistry) -> Vec<String> {
-        registry.rules.iter().map(|r| r.id().to_string()).collect()
-    }
-
     fn has_rule(registry: &RuleRegistry, id: &str) -> bool {
         registry.rules.iter().any(|r| r.id() == id)
     }
@@ -1257,7 +1313,7 @@ mod tests {
     fn configure_rules_warns_on_unknown_rule_id() {
         let mut registry = RuleRegistry::new();
         let mut opts = std::collections::HashMap::new();
-        opts.insert("py/does-not-exist".to_string(), serde_yaml_ng::Value::Null);
+        opts.insert("py/does-not-exist".to_string(), yaml_serde::Value::Null);
         let warnings = registry.configure_rules(&opts).unwrap();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("py/does-not-exist"));
@@ -1267,7 +1323,7 @@ mod tests {
     fn configure_rules_no_warning_for_known_rule() {
         let mut registry = RuleRegistry::new();
         let mut opts = std::collections::HashMap::new();
-        opts.insert("py/no-eval".to_string(), serde_yaml_ng::Value::Null);
+        opts.insert("py/no-eval".to_string(), yaml_serde::Value::Null);
         let warnings = registry.configure_rules(&opts).unwrap();
         assert!(warnings.is_empty());
     }

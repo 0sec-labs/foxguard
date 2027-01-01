@@ -435,6 +435,9 @@ rules:
 | `java/taint-sql-injection` | CWE-89 | `executeQuery`, `execute`, `prepareStatement`, JPA `createQuery` / `createNativeQuery` |
 | `java/taint-ssrf` | CWE-918 | `new URL(...)`, `new URI(...)`, Spring `RestTemplate` request methods |
 | `java/taint-unsafe-deserialization` | CWE-502 | `new ObjectInputStream(...)`, `new XMLDecoder(...)`, `Yaml.load(...)` |
+| `java/taint-expression-language-injection` | CWE-917 | Spring `ExpressionParser.parseExpression`/`parseRaw`, `Ognl.getValue`/`setValue`/`parseExpression`, `MVEL.eval*`/`compileExpression`, `ExpressionFactory.createValueExpression`/`createMethodExpression`, `ELProcessor.eval`. A `SimpleEvaluationContext` that dominates every SpEL evaluation is a mitigation. |
+| `java/taint-jndi-injection` | CWE-74 | `Context`/`InitialContext`/`DirContext`/`LdapContext`/`JndiTemplate` `lookup` and `lookupLink`, `JdbcRowSetImpl.setDataSourceName`, `setJndiName`. A fixed allow-list, literal equality or constant-prefix check that dominates the lookup is a mitigation. |
+| `java/taint-log-injection` | CWE-117 | `trace`/`debug`/`info`/`warn`/`error`/`fatal`/`log`/`severe`/`warning`/`fine*` on SLF4J, Log4j, `java.util.logging` and Commons Logging loggers. CR/LF neutralisers are mitigations; parameterised logging is not. Log4Shell-style message lookups are out of scope. |
 
 Sources currently covered:
 

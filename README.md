@@ -12,7 +12,7 @@
 <p align="center">
   <strong>Fast local security scanning for code, secrets, dependencies, and crypto risk.</strong>
   <br />
-  <sub>Part of <a href="https://github.com/0sec-labs/0security">0security</a>, the security agent for your code.</sub>
+  <sub>The static analysis engine of <a href="https://github.com/0sec-labs/0security">0security</a>, the security agent for your code.</sub>
 </p>
 
 <p align="center">
@@ -22,8 +22,6 @@
   <a href="https://pypi.org/project/foxguard/"><img src="https://img.shields.io/pypi/v/foxguard?color=d97706&label=PyPI" alt="PyPI" /></a>
   <a href="https://github.com/apps/foxguard-app/installations/new"><img src="https://img.shields.io/badge/GitHub_App-Install-2ea44f?logo=github" alt="Install GitHub App" /></a>
 </p>
-
-> **foxguard is now part of [0security](https://github.com/0sec-labs/0security)** (`packages/foxguard`). Development, issues and releases happen there; install both with the [0security installer](https://github.com/0sec-labs/0security). This repo keeps the GitHub App, GitHub Action, pre-commit hook and VS Code extension.
 
 ```sh
 npx foxguard .
@@ -45,15 +43,14 @@ npx foxguard .
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/0sec-labs/0security/main/install.sh | bash   # current build, installed with 0security
-cargo install --git https://github.com/0sec-labs/0security foxguard --locked   # current build from source
-npx foxguard .                                      # zero install (published package, may lag)
-pipx install foxguard                               # prebuilt CLI from PyPI (may lag)
-curl -fsSL https://foxguard.dev/install.sh | sh     # prebuilt binary (macOS/Linux, may lag)
-cargo install foxguard                              # from source (published crate, may lag)
+npx foxguard .                                      # zero install
+pipx install foxguard                               # prebuilt CLI from PyPI
+curl -fsSL https://foxguard.dev/install.sh | sh     # prebuilt binary (macOS/Linux)
+cargo install --git https://github.com/0sec-labs/foxguard foxguard --locked   # current main from source
+curl -fsSL https://raw.githubusercontent.com/0sec-labs/0security/main/install.sh | bash   # with 0security
 ```
 
-The first line installs `0security` and `foxguard` from the current 0security release. The other channels are the standalone packages published from this repository, which are not rebuilt for every 0security release.
+This repository is the home of foxguard: development, issues and releases happen here. [0security](https://github.com/0sec-labs/0security) does not build foxguard itself; it ships a pinned `foxguard-vX.Y.Z` release from this repository (see [releasing](docs/releasing.md)) and its installer puts `foxguard` next to `0`, verified against the release `checksums.txt`. The npm, PyPI, crates.io and install-script channels follow the `vX.Y.Z` releases and can lag the pinned releases.
 
 Standalone binary installers verify GitHub release binaries against `checksums.txt`. Release binaries also publish GitHub artifact attestations; use `gh attestation verify` for manual verification, or see [release provenance](docs/release-provenance.md).
 
@@ -66,7 +63,7 @@ provided. Alpine/musl users should use the standalone Linux release binaries.
 **GitHub Action:**
 
 ```yaml
-- uses: 0sec-labs/foxguard/action@v0.14.3
+- uses: 0sec-labs/foxguard/action@v0.14.2
   with:
     path: .
     severity: medium
@@ -79,12 +76,12 @@ provided. Alpine/musl users should use the standalone Linux release binaries.
 ```yaml
 repos:
   - repo: https://github.com/0sec-labs/foxguard
-    rev: v0.14.3
+    rev: v0.14.2
     hooks:
       - id: foxguard
 ```
 
-Integrations: [GitHub App](https://github.com/apps/foxguard-app/installations/new), [VS Code](https://marketplace.visualstudio.com/items?itemName=peaktwilight.foxguard), [Claude Code plugin](docs/claude-code-integration.md), and [MCP server](docs/mcp-server.md).
+Integrations: [GitHub App](https://github.com/apps/foxguard-app/installations/new), [VS Code](https://marketplace.visualstudio.com/items?itemName=peaktwilight.foxguard), [Claude Code plugin](docs/claude-code-integration.md), [MCP server](docs/mcp-server.md) (`foxguard-mcp`), and a language server (`foxguard lsp`, [docs](docs/agent-editor-integration.md#language-server)) for editor diagnostics, hover explanations and suppression quick fixes.
 
 ### Hosted GitHub App operations
 
@@ -117,6 +114,8 @@ the hosted application.
 ```sh
 foxguard .                              # scan everything
 foxguard diff main .                    # only new findings vs main
+foxguard diff main . --staged           # pre-commit: new findings in staged files only
+git diff --name-only -z main | foxguard diff main . --changed-files-from -   # only those files
 foxguard tui .                          # interactive terminal review
 foxguard secrets .                      # leaked credentials and keys
 foxguard sca .                          # dependency vulnerabilities from OSV
@@ -244,6 +243,7 @@ Git Diff remains a separate comparison against a branch.
 | Swift | Yes | Yes | iOS |
 | Haskell | Yes | -- | Cardano seed rules |
 | Groovy (Gradle, Jenkinsfile, Grails) | Yes | -- | Jenkins pipelines |
+| FreeMarker (`.ftl`, `.ftlh`), JSP (`.jsp`, `.jspf`, `.tag`) | Yes (text-based) | -- | Template XSS, injection, inclusion |
 
 Taint tracking also covers C, Bash, and Solidity. Config, manifest, and external-rule scans cover Dockerfile, Nginx, Apache, HAProxy, HCL/Terraform, YAML/JSON/XML/HTML, C via Semgrep YAML/Coccinelle, and more.
 
@@ -293,4 +293,4 @@ See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for rule authoring, tests, and develo
 
 ## License
 
-MIT OR Apache-2.0 -- [0sec Labs](https://0.security)
+Apache-2.0 -- [0sec Labs](https://0.security). See [`LICENSE`](./LICENSE) and [`THIRD-PARTY-LICENSES.md`](./THIRD-PARTY-LICENSES.md).

@@ -12,6 +12,8 @@ pub mod fix;
 pub mod git;
 #[cfg(feature = "github-app")]
 pub mod github_app;
+pub mod graph;
+pub mod lsp;
 pub mod output;
 pub mod path_identity;
 pub mod pr_policy;
@@ -19,6 +21,7 @@ pub mod report;
 pub mod rules;
 pub mod scan_plan;
 pub mod secrets;
+pub mod test_code;
 pub mod tui;
 
 use serde::{Deserialize, Serialize};
@@ -77,6 +80,10 @@ pub enum Language {
     Dart,
     Haskell,
     Groovy,
+    /// FreeMarker templates (`.ftl`, `.ftlh`, `.ftlx`). Text-based rules only.
+    Freemarker,
+    /// JSP pages, fragments and tag files (`.jsp`, `.jspf`, `.tag`). Text-based rules only.
+    Jsp,
     /// Pseudo-language for Semgrep `languages: [regex]` rules.
     ///
     /// A `Regex`-language rule carries only `pattern-regex` / `pattern-not-regex`
@@ -121,6 +128,8 @@ impl std::fmt::Display for Language {
             Language::Dart => write!(f, "dart"),
             Language::Haskell => write!(f, "haskell"),
             Language::Groovy => write!(f, "groovy"),
+            Language::Freemarker => write!(f, "freemarker"),
+            Language::Jsp => write!(f, "jsp"),
             Language::Regex => write!(f, "regex"),
         }
     }

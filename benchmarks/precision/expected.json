@@ -1,17 +1,17 @@
 {
   "aggregate": {
-    "false_positive": 34,
-    "labeled": 50,
-    "reviewed": 50,
-    "reviewed_noise_rate": 0.68,
-    "reviewed_precision": 0.32,
-    "total": 50,
-    "true_positive": 16,
+    "false_positive": 31,
+    "labeled": 52,
+    "reviewed": 52,
+    "reviewed_noise_rate": 0.5962,
+    "reviewed_precision": 0.4038,
+    "total": 52,
+    "true_positive": 21,
     "unsure": 0
   },
-  "evaluator_digest": "sha256:6153b1650e5364ff52f78703e855e5974412916bbe6f8747f2638d188860684f",
+  "evaluator_digest": "sha256:d741263b746f128c70f6ebb901b42e8d034d1c3c2d968e1df5d28736d4fb6efc",
   "generated_by": "benchmarks/precision/precision.py",
-  "negative_control_corpus_digest": "sha256:af2ae62a16ddd2fad476cf7559dd84d541fc978d890fa5b543a60c0fa562d669",
+  "negative_control_corpus_digest": "sha256:fe0af0abefd9d6ef90fc4f0e990706230d721561ad592577f73fef341d9993ff",
   "repos": {
     "echo": {
       "false_positive": 2,
@@ -43,6 +43,16 @@
       "true_positive": 0,
       "unsure": 0
     },
+    "groovy-ci-samples": {
+      "false_positive": 0,
+      "labeled": 5,
+      "reviewed": 5,
+      "reviewed_noise_rate": 0.0,
+      "reviewed_precision": 1.0,
+      "total": 5,
+      "true_positive": 5,
+      "unsure": 0
+    },
     "juice-shop": {
       "false_positive": 11,
       "labeled": 26,
@@ -54,12 +64,12 @@
       "unsure": 0
     },
     "owasp-benchmark-java": {
-      "false_positive": 14,
-      "labeled": 14,
-      "reviewed": 14,
+      "false_positive": 11,
+      "labeled": 11,
+      "reviewed": 11,
       "reviewed_noise_rate": 1.0,
       "reviewed_precision": 0.0,
-      "total": 14,
+      "total": 11,
       "true_positive": 0,
       "unsure": 0
     }
@@ -75,13 +85,53 @@
       "true_positive": 0,
       "unsure": 0
     },
+    "groovy/jenkins-sh-interpolation": {
+      "false_positive": 0,
+      "labeled": 2,
+      "reviewed": 2,
+      "reviewed_noise_rate": 0.0,
+      "reviewed_precision": 1.0,
+      "total": 2,
+      "true_positive": 2,
+      "unsure": 0
+    },
+    "groovy/no-command-injection": {
+      "false_positive": 0,
+      "labeled": 1,
+      "reviewed": 1,
+      "reviewed_noise_rate": 0.0,
+      "reviewed_precision": 1.0,
+      "total": 1,
+      "true_positive": 1,
+      "unsure": 0
+    },
+    "groovy/no-hardcoded-secret": {
+      "false_positive": 0,
+      "labeled": 1,
+      "reviewed": 1,
+      "reviewed_noise_rate": 0.0,
+      "reviewed_precision": 1.0,
+      "total": 1,
+      "true_positive": 1,
+      "unsure": 0
+    },
+    "groovy/no-unsafe-eval": {
+      "false_positive": 0,
+      "labeled": 1,
+      "reviewed": 1,
+      "reviewed_noise_rate": 0.0,
+      "reviewed_precision": 1.0,
+      "total": 1,
+      "true_positive": 1,
+      "unsure": 0
+    },
     "java/no-path-traversal": {
-      "false_positive": 12,
-      "labeled": 12,
-      "reviewed": 12,
+      "false_positive": 8,
+      "labeled": 8,
+      "reviewed": 8,
       "reviewed_noise_rate": 1.0,
       "reviewed_precision": 0.0,
-      "total": 12,
+      "total": 8,
       "true_positive": 0,
       "unsure": 0
     },
@@ -92,6 +142,16 @@
       "reviewed_noise_rate": 1.0,
       "reviewed_precision": 0.0,
       "total": 2,
+      "true_positive": 0,
+      "unsure": 0
+    },
+    "java/no-xxe": {
+      "false_positive": 1,
+      "labeled": 1,
+      "reviewed": 1,
+      "reviewed_noise_rate": 1.0,
+      "reviewed_precision": 0.0,
+      "total": 1,
       "true_positive": 0,
       "unsure": 0
     },

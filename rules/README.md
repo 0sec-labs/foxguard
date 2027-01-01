@@ -2,17 +2,17 @@
 
 ## What this is
 
-A directory of Semgrep-compatible YAML rule packs that **ship inside the `foxguard` binary and load by default**. `rules/` is embedded at compile time via `include_dir!` ([`src/rules/mod.rs:35`](../src/rules/mod.rs)); the Semgrep-compat loader walks the tree recursively, registers every `.yaml` / `.yml` file alongside the 188 Rust rules in the same `RuleRegistry::new()` call ([`src/rules/mod.rs:538`](../src/rules/mod.rs)), and skips `queries/` subdirs so companion CodeQL pack metadata doesn't reach the YAML parser ([`src/rules/semgrep_compat.rs:1198-1208`](../src/rules/semgrep_compat.rs)).
+A directory of Semgrep-compatible YAML rule packs that **ship inside the `foxguard` binary and load by default**. `rules/` is embedded at compile time via `include_dir!`; the Semgrep-compat loader walks the tree recursively, registers every `.yaml` / `.yml` file alongside the Rust rules in the same `RuleRegistry::new()` call, and skips `queries/` subdirs so companion CodeQL pack metadata doesn't reach the YAML parser.
 
 Plain `foxguard <target>` therefore runs the kernel/dirty-frag-class pack today without any flags. The packs are versioned alongside the engine and reviewed at the same bar as Rust rules.
 
 ## How to disable
 
-`--no-builtins` ([`src/cli.rs:86-88`](../src/cli.rs), wired in [`src/app.rs:682-686`](../src/app.rs)) suppresses both the Rust core and the bundled YAML packs. There is no separate flag to disable bundled YAML alone — if and when someone needs that, we'll add one.
+`--no-builtins` suppresses both the Rust core and the bundled YAML packs. There is no separate flag to disable bundled YAML alone — if and when someone needs that, we'll add one.
 
 ## Adding external packs on top
 
-`--rules <path>` ([`src/cli.rs:76-78`](../src/cli.rs)) still loads additional Semgrep-shaped YAML rules from a directory or file, layered on top of the bundled set in the same registry ([`src/app.rs:688-695`](../src/app.rs)). Use it for organization-specific rule libraries or third-party packs.
+`--rules <path>` still loads additional Semgrep-shaped YAML rules from a directory or file, layered on top of the bundled set in the same registry. Use it for organization-specific rule libraries or third-party packs.
 
 ```sh
 foxguard --rules /path/to/org-rules ./target/

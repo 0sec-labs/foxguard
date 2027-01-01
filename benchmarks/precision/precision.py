@@ -47,6 +47,20 @@ MAX_CAPTURE_BYTES = 1024 * 1024
 MAX_SCANNER_FILE_BYTES = 16 * 1024 * 1024
 
 
+# In-repo sample sets scanned in addition to the pinned clones in corpus.toml.
+# They are deliberately not in corpus.toml: that file is sealed by
+# fixed_cases_v2.py, which requires every entry to be a pinned https clone.
+LOCAL_SAMPLES = [
+    {
+        "name": "groovy-ci-samples",
+        "local_path": "benchmarks/precision/samples/groovy-ci",
+        "language": "groovy",
+        "scan_subdir": ".",
+        "notes": "Original in-repo Groovy sample set (Jenkinsfile, Gradle build, shared-library var, class) written for this corpus; no third-party code. Not a production-code noise measurement.",
+    },
+]
+
+
 @dataclass
 class Settings:
     fail_on_missing_labels: bool = True
@@ -63,6 +77,8 @@ class RepoEntry:
     ref: str
     language: str
     scan_subdir: str = "."
+    # In-repo sample set (path relative to the repository root) instead of a clone.
+    local_path: str = ""
     exclude: list[str] = field(default_factory=list)
     skip: bool = False
     notes: str = ""
@@ -170,8 +186,9 @@ def load_manifest(path: Path) -> tuple[list[RepoEntry], Settings]:
     repos = [
         RepoEntry(
             name=raw["name"],
-            url=raw["url"],
-            ref=raw["ref"],
+            url=raw.get("url", ""),
+            ref=raw.get("ref", ""),
+            local_path=raw.get("local_path", ""),
             language=raw["language"],
             scan_subdir=raw.get("scan_subdir", "."),
             exclude=list(raw.get("exclude", [])),
@@ -180,6 +197,15 @@ def load_manifest(path: Path) -> tuple[list[RepoEntry], Settings]:
         )
         for raw in data.get("repos", [])
     ]
+    if path.resolve() == DEFAULT_MANIFEST.resolve():
+        repos += [
+            RepoEntry(
+                name=raw["name"], url="", ref="", local_path=raw["local_path"],
+                language=raw["language"], scan_subdir=raw["scan_subdir"],
+                notes=raw["notes"],
+            )
+            for raw in LOCAL_SAMPLES
+        ]
     return repos, settings
 
 
@@ -221,6 +247,8 @@ def load_labels(path: Path) -> dict[str, Label]:
 
 
 def ensure_repo(repo: RepoEntry, workdir: Path) -> Path:
+    if repo.local_path:
+        return (REPO_ROOT / repo.local_path).resolve()
     target = workdir / repo.name
     if not target.exists():
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -599,6 +627,11 @@ def validate(manifest_path: Path, labels_path: Path, expected_path: Path) -> int
         if repo.name in names:
             errors.append(f"duplicate repo name: {repo.name}")
         names.add(repo.name)
+        if repo.local_path:
+            local = (REPO_ROOT / repo.local_path).resolve()
+            if not local.is_relative_to(REPO_ROOT) or not local.is_dir():
+                errors.append(f"{repo.name}: local_path must be a directory inside the crate")
+            continue
         if not sha_re.match(repo.ref):
             errors.append(f"{repo.name}: ref must be a full 40-character SHA")
         if not repo.url.startswith("https://"):
@@ -649,7 +682,7 @@ def run(args: argparse.Namespace) -> int:
     for repo in repos:
         if repo.skip:
             continue
-        print(f"[precision] {repo.name}: checkout {repo.ref}")
+        print(f"[precision] {repo.name}: checkout {repo.ref or repo.local_path}")
         repo_dir = ensure_repo(repo, args.workdir)
         print(f"[precision] {repo.name}: scan {repo.scan_subdir}")
         all_findings.extend(scan_repo(repo, repo_dir, args.foxguard, args.results_dir))

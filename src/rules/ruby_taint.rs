@@ -429,14 +429,6 @@ impl TaintLanguageAdapter<()> for RubyTaintAdapter {
             }
         }
     }
-
-    fn expression_taint(
-        expr: Node<'_>,
-        ctx: &RubyCtx<'_>,
-        state: &TaintState,
-    ) -> Option<(String, usize)> {
-        expression_taint(expr, ctx, state)
-    }
 }
 
 // ─── Internal helpers ─────────────────────────────────────────────────────
@@ -906,6 +898,8 @@ fn match_source(node: Node<'_>, source: &str, spec: &TaintSpec) -> Option<String
             | NodeMatcher::TypedName { .. }
             // Java-only typed-assignment sink; no-op in source position here.
             | NodeMatcher::TypedAssignTarget { .. }
+            | NodeMatcher::TypedReceiverCall { .. }
+            | NodeMatcher::TypedConstructorSink { .. }
             // Ellipsis-string source `"..."`; no Ruby registry rule uses this
             // source shape, so the Ruby engine does not seed string literals.
             | NodeMatcher::LiteralString { .. }

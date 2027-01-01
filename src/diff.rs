@@ -2,8 +2,10 @@ use crate::engine::{
     coccinelle, scan_directory_with_notices, scan_paths_with_root_with_notices, ScanResult,
     ScanStats,
 };
+use crate::git::{changed_files, ChangeSelection};
 use crate::path_identity::{finding_path_key, stored_path_key};
 use crate::rules::RuleRegistry;
+use crate::scan_plan::resolve_diff_changed_paths;
 use crate::Finding;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -209,23 +211,57 @@ fn diff_findings_with_root(current: Vec<Finding>, base: Vec<Finding>, root: &Pat
     }
 }
 
-/// Run a full diff scan: scan current tree, scan target branch files, return new findings.
-pub fn run_diff(
-    scan_path: &str,
-    target: &str,
-    registry: &RuleRegistry,
-    max_file_size: u64,
-) -> Result<(ScanResult, DiffResult), String> {
-    Ok(run_diff_with_warnings(scan_path, target, registry, max_file_size)?.0)
-}
-
 pub fn run_diff_with_warnings(
     scan_path: &str,
     target: &str,
     registry: &RuleRegistry,
     max_file_size: u64,
 ) -> Result<((ScanResult, DiffResult), Vec<String>), String> {
-    run_diff_with_coccinelle_warnings(scan_path, target, registry, &[], max_file_size)
+    run_diff_with_coccinelle_warnings(
+        scan_path,
+        target,
+        registry,
+        &[],
+        max_file_size,
+        &DiffScope::Default,
+    )
+}
+
+/// Which files a diff run compares.
+#[derive(Debug, Clone, Default)]
+pub enum DiffScope {
+    /// Scan the whole tree; findings are diffed for files changed since the target.
+    #[default]
+    Default,
+    /// Only the files staged in the index.
+    Staged,
+    /// Only the files in this raw list (NUL or newline separated, root-relative).
+    List(Vec<u8>),
+}
+
+/// Explicit files plus notices produced while resolving them.
+type ScopedFiles = (Vec<PathBuf>, Vec<String>);
+
+/// Resolve a scope to explicit files plus notices; `None` means the default scan.
+fn resolve_scope(scan_root: &Path, scope: &DiffScope) -> Result<Option<ScopedFiles>, String> {
+    match scope {
+        DiffScope::Default => Ok(None),
+        DiffScope::Staged => {
+            let staged = changed_files(scan_root, ChangeSelection::Staged)?;
+            let mut notices = Vec::new();
+            let unstaged = changed_files(scan_root, ChangeSelection::Unstaged)?;
+            let dirty = staged.iter().filter(|path| unstaged.contains(path)).count();
+            if dirty > 0 {
+                notices.push(format!(
+                    "{dirty} staged file{} also {} unstaged edits; the diff reads the working-tree content",
+                    if dirty == 1 { "" } else { "s" },
+                    if dirty == 1 { "has" } else { "have" },
+                ));
+            }
+            Ok(Some((staged, notices)))
+        }
+        DiffScope::List(raw) => resolve_diff_changed_paths(scan_root, raw).map(Some),
+    }
 }
 
 pub fn run_diff_with_coccinelle_warnings(
@@ -234,6 +270,7 @@ pub fn run_diff_with_coccinelle_warnings(
     registry: &RuleRegistry,
     coccinelle_rules: &[coccinelle::CoccinelleRule],
     max_file_size: u64,
+    scope: &DiffScope,
 ) -> Result<((ScanResult, DiffResult), Vec<String>), String> {
     let scan_root = Path::new(scan_path);
     let repo = repo_root(scan_root)?;
@@ -242,9 +279,18 @@ pub fn run_diff_with_coccinelle_warnings(
     run_git(&repo, &["rev-parse", "--verify", target])
         .map_err(|_| format!("Target ref '{}' does not exist", target))?;
 
-    // Scan current working tree
-    let (mut current_result, mut warnings) =
-        scan_directory_with_notices(scan_path, registry, max_file_size, None);
+    let scoped = resolve_scope(scan_root, scope)?;
+
+    // Scan current working tree (or only the scoped files)
+    let (mut current_result, mut warnings) = match &scoped {
+        Some((files, notices)) => {
+            let (result, mut warnings) =
+                scan_paths_with_root_with_notices(scan_root, files, registry, max_file_size, None);
+            warnings.splice(0..0, notices.iter().cloned());
+            (result, warnings)
+        }
+        None => scan_directory_with_notices(scan_path, registry, max_file_size, None),
+    };
     if let Some(errors) = current_result.stats.error_summary() {
         return Err(format!(
             "Scan incomplete: {errors}.\n{}",
@@ -255,12 +301,29 @@ pub fn run_diff_with_coccinelle_warnings(
         append_coccinelle_scan(
             &mut current_result,
             &mut warnings,
-            coccinelle::scan_path_with_notices(scan_root, coccinelle_rules, max_file_size, None),
+            match &scoped {
+                Some((files, _)) => coccinelle::scan_paths_with_notices(
+                    scan_root,
+                    files,
+                    coccinelle_rules,
+                    max_file_size,
+                    None,
+                ),
+                None => coccinelle::scan_path_with_notices(
+                    scan_root,
+                    coccinelle_rules,
+                    max_file_size,
+                    None,
+                ),
+            },
         );
     }
 
-    // Get changed files between target and HEAD
-    let changed = changed_files_vs_target(&repo, target)?;
+    // Files to compare: the explicit scope, else those changed between target and HEAD
+    let changed = match scoped {
+        Some((files, _)) => files,
+        None => changed_files_vs_target(&repo, target)?,
+    };
 
     if changed.is_empty() {
         // No changed files — everything is existing

@@ -428,6 +428,8 @@ fn adapter_diff_args(request: &AdapterRequest, path: &str, base: &str) -> DiffAr
             request.workspace_root.as_deref(),
         ),
         no_builtins: request.no_builtins,
+        staged: false,
+        changed_files_from: None,
         output: None,
         github_pr: None,
         pr_security_policy: pr_security_policy_args(request),
