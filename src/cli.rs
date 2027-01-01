@@ -33,6 +33,18 @@ pub enum SeverityFilter {
     Critical,
 }
 
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum, Deserialize, serde::Serialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ScanProfile {
+    /// Focus on security findings, omitting test code and review-only checks.
+    #[default]
+    Default,
+    /// Include test-code findings, speculative review notes and hygiene checks.
+    Strict,
+}
+
 #[derive(Args, Debug, Clone, Default)]
 pub struct ChangeModeArgs {
     /// Scan changed files only (legacy: staged first, then unstaged/untracked)
@@ -121,6 +133,10 @@ impl PrSecurityPolicyArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct ScanArgs {
+    /// Security reporting profile (overrides scan.profile)
+    #[arg(long, value_enum)]
+    pub profile: Option<ScanProfile>,
+
     /// Path to scan
     #[arg(default_value = ".")]
     pub path: String,
@@ -298,6 +314,10 @@ pub struct BaselineArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct BaselineScanArgs {
+    /// Security reporting profile to capture in the baseline
+    #[arg(long, value_enum)]
+    pub profile: Option<ScanProfile>,
+
     /// Path to scan
     #[arg(default_value = ".")]
     pub path: String,
@@ -446,6 +466,10 @@ pub struct SecretsArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct DiffArgs {
+    /// Security reporting profile for new findings (overrides scan.profile)
+    #[arg(long, value_enum)]
+    pub profile: Option<ScanProfile>,
+
     /// Target branch to compare against (e.g., "main", "origin/main")
     #[arg()]
     pub target: String,
@@ -518,6 +542,10 @@ pub struct DiffArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct TuiArgs {
+    /// Security reporting profile for scans and diffs (overrides scan.profile)
+    #[arg(long, value_enum, conflicts_with = "secrets")]
+    pub profile: Option<ScanProfile>,
+
     /// Path to scan
     #[arg(default_value = ".")]
     pub path: String,
@@ -749,6 +777,7 @@ impl PqcArgs {
     /// Convert to `ScanArgs` with `pq_mode` enabled.
     pub fn to_scan_args(&self) -> ScanArgs {
         ScanArgs {
+            profile: Some(ScanProfile::Strict),
             views: Default::default(),
             path: self.path.clone(),
             config: self.config.clone(),
@@ -789,6 +818,7 @@ impl ScaArgs {
     /// Convert to `ScanArgs` with dependency vulnerability scanning enabled.
     pub fn to_scan_args(&self) -> ScanArgs {
         ScanArgs {
+            profile: Some(ScanProfile::Strict),
             views: Default::default(),
             path: self.path.clone(),
             config: self.config.clone(),
@@ -826,6 +856,7 @@ impl ScaArgs {
 impl BaselineScanArgs {
     pub fn to_scan_args(&self) -> ScanArgs {
         ScanArgs {
+            profile: self.profile,
             views: Default::default(),
             path: self.path.clone(),
             config: self.config.clone(),

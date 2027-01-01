@@ -3,9 +3,11 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use crate::impl_rule;
+use crate::rules::common::InputSource;
 use crate::rules::common::{
     hardcoded_secret_re, is_secret_value_long_enough, make_finding, walk_tree,
 };
+use crate::rules::local_calls::LocalCalls;
 use crate::rules::Rule;
 use crate::{Language, Severity};
 
@@ -32,23 +34,13 @@ fn last_path_segment(func_text: &str) -> &str {
     }
 }
 
-/// Returns the `Type::method` tail of a call path: the last two `::`-separated
-/// segments joined by `::`, or the whole text if there is only one segment.
-///
-/// `std::path::Path::new` -> `Path::new`, `PathBuf::from` -> `PathBuf::from`,
-/// `validate_path_new` -> `validate_path_new`. Lets path-traversal match the
-/// constructor call exactly instead of via substring.
-fn last_two_path_segments(func_text: &str) -> String {
-    let trimmed = match func_text.find('<') {
-        Some(idx) => func_text[..idx].trim(),
-        None => func_text.trim(),
-    };
-    let parts: Vec<&str> = trimmed.split("::").collect();
-    match parts.len() {
-        0 => String::new(),
-        1 => parts[0].to_string(),
-        n => format!("{}::{}", parts[n - 2], parts[n - 1]),
-    }
+/// Match a qualified or bare `Type::method` without allocating for each call.
+fn last_two_path_segments(func_text: &str) -> &str {
+    let trimmed = func_text.split('<').next().unwrap_or_default().trim();
+    trimmed
+        .rsplitn(3, "::")
+        .nth(2)
+        .map_or(trimmed, |prefix| &trimmed[prefix.len() + 2..])
 }
 
 // ─── Static regex helpers (compiled once) ────────────────────────────────────
@@ -162,6 +154,36 @@ fn weak_hash_algo_in_call(func_text: &str) -> Option<&'static str> {
 
 // ─── Rule 1: unsafe-block ─────────────────────────────────────────────────────
 
+// A rationale documents a review obligation, not proof of memory safety.
+fn has_safety_comment(mut node: tree_sitter::Node<'_>, src: &str) -> bool {
+    let row = node.start_position().row;
+    while let Some(parent) = node.parent() {
+        if parent.start_position().row != row {
+            break;
+        }
+        node = parent;
+    }
+    while let Some(comment) = node.prev_named_sibling() {
+        if comment.kind() != "line_comment"
+            || comment.end_position().row + 1 < node.start_position().row
+            || !src[..comment.start_byte()]
+                .rsplit('\n')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+        {
+            break;
+        }
+        let text = src[comment.byte_range()].trim_start_matches('/').trim();
+        if let Some(reason) = text.strip_prefix("SAFETY:") {
+            return !reason.trim().is_empty();
+        }
+        node = comment;
+    }
+    false
+}
+
 pub struct UnsafeBlock;
 
 impl_rule! {
@@ -177,14 +199,23 @@ impl_rule! {
 
         walk_tree(tree.root_node(), source, &mut |node, src| {
             if node.kind() == "unsafe_block" {
-                findings.push(make_finding(
+                let documented = has_safety_comment(node, src);
+                let mut finding = make_finding(
                     _self.id(),
-                    _self.severity(),
+                    if documented { Severity::Low } else { _self.severity() },
                     _self.cwe(),
-                    "unsafe block bypasses Rust memory safety — ensure correctness is manually verified",
+                    if documented {
+                        "Documented unsafe block — verify that the SAFETY rationale still holds"
+                    } else {
+                        "unsafe block bypasses Rust memory safety — ensure correctness is manually verified"
+                    },
                     node,
                     src,
-                ));
+                );
+                if documented {
+                    finding.tags.push("documented-unsafe".into());
+                }
+                findings.push(finding);
             }
         });
         findings
@@ -590,6 +621,7 @@ impl_rule! {
     fn check(_self, source, tree) {
 
         let mut findings = Vec::new();
+        let mut calls = None;
 
         walk_tree(tree.root_node(), source, &mut |node, src| {
             if node.kind() == "call_expression" {
@@ -611,7 +643,7 @@ impl_rule! {
                         if let Some(args) = node.child_by_field_name("arguments") {
                             if let Some(first_arg) = args.named_child(0) {
                                 if first_arg.kind() != "string_literal" {
-                                    findings.push(make_finding(
+                                    let mut finding = make_finding(
                                         _self.id(),
                                         _self.severity(),
                                         _self.cwe(),
@@ -621,7 +653,14 @@ impl_rule! {
                                         ),
                                         node,
                                         src,
-                                    ));
+                                    );
+                                    let origin = if calls.get_or_insert_with(|| LocalCalls::new(tree.root_node(), source))
+                                        .fixed(first_arg, |n| immutable_local(n, src)) {
+                                        finding.tags.push("fixed-helper".into());
+                                        InputSource::Internal
+                                    } else { rust_input(first_arg, src, 0) };
+                                    origin.annotate(&mut finding);
+                                    findings.push(finding);
                                 }
                             }
                         }
@@ -636,6 +675,325 @@ impl_rule! {
 
 // ─── Rule 9: no-path-traversal ────────────────────────────────────────────────
 
+// Find a local in the nearest enclosing block. Never cross a closure, a
+// pattern that could rebind the name, or a nested item boundary.
+fn local_binding<'a>(
+    mut node: tree_sitter::Node<'a>,
+    name: &str,
+    src: &str,
+) -> Option<tree_sitter::Node<'a>> {
+    while let Some(parent) = node.parent() {
+        match parent.kind() {
+            "block" => {
+                let mut prev = node.prev_named_sibling();
+                while let Some(binding) = prev {
+                    prev = binding.prev_named_sibling();
+                    if binding.kind() != "let_declaration" {
+                        continue;
+                    }
+                    let pattern = binding.child_by_field_name("pattern")?;
+                    let text = &src[pattern.byte_range()];
+                    if pattern.kind() == "identifier" {
+                        if text == name {
+                            return Some(binding);
+                        }
+                    } else if text.contains(name) {
+                        return None;
+                    }
+                }
+            }
+            "for_expression" | "match_arm" => {
+                let pattern = parent.child_by_field_name("pattern")?;
+                if src[pattern.byte_range()].contains(name) {
+                    return None;
+                }
+            }
+            "if_expression" | "while_expression" => {
+                let condition = parent.child_by_field_name("condition")?;
+                if matches!(condition.kind(), "let_condition" | "let_chain") {
+                    return None;
+                }
+            }
+            "function_item" | "closure_expression" | "const_item" | "static_item" | "mod_item" => {
+                return None
+            }
+            _ => {}
+        }
+        node = parent;
+    }
+    None
+}
+
+fn constant_path(mut arg: tree_sitter::Node<'_>, src: &str) -> bool {
+    if arg.kind() == "reference_expression" {
+        let Some(value) = arg.child_by_field_name("value") else {
+            return false;
+        };
+        arg = value;
+    }
+    if arg_is_constant(arg, src) {
+        return true;
+    }
+    if arg.kind() != "identifier" {
+        return false;
+    }
+    immutable_local(arg, src)
+        .is_some_and(|v| matches!(v.kind(), "string_literal" | "raw_string_literal"))
+}
+
+fn immutable_local<'t>(arg: tree_sitter::Node<'t>, src: &str) -> Option<tree_sitter::Node<'t>> {
+    let binding = local_binding(arg, &src[arg.byte_range()], src)?;
+    // `let mut` can have been reassigned since the initializer.
+    let mut cursor = binding.walk();
+    if binding
+        .named_children(&mut cursor)
+        .any(|c| c.kind() == "mutable_specifier")
+    {
+        return None;
+    }
+    binding.child_by_field_name("value")
+}
+
+// Wrapping a path for storage or returning it to a caller is not itself
+// an access. Keep the boundary visible since the eventual use is unknown.
+fn path_is_data(mut node: tree_sitter::Node<'_>, src: &str) -> bool {
+    let Some(mut parent) = node.parent() else {
+        return false;
+    };
+    if parent.kind() == "arguments" {
+        let Some(call) = parent.parent() else {
+            return false;
+        };
+        if !call
+            .child_by_field_name("function")
+            .is_some_and(|f| matches!(&src[f.byte_range()], "Some" | "Ok"))
+        {
+            return false;
+        }
+        node = call;
+        let Some(outer) = call.parent() else {
+            return false;
+        };
+        parent = outer;
+    }
+    match parent.kind() {
+        "field_initializer" => parent.child_by_field_name("value") == Some(node),
+        "return_expression" => true,
+        "block" => {
+            node.next_named_sibling().is_none()
+                && parent.parent().is_some_and(|p| p.kind() == "function_item")
+        }
+        _ => false,
+    }
+}
+
+fn rust_input(node: tree_sitter::Node<'_>, src: &str, depth: usize) -> InputSource {
+    use InputSource::*;
+    if depth >= 10 || node.has_error() {
+        return Unknown;
+    }
+    let classify = |n| rust_input(n, src, depth + 1);
+    match node.kind() {
+        "string_literal" | "raw_string_literal" => Internal,
+        "identifier" => immutable_local(node, src).map_or(Unknown, classify),
+        "reference_expression" => node.child_by_field_name("value").map_or(Unknown, classify),
+        "try_expression" | "parenthesized_expression" => {
+            node.named_child(0).map_or(Unknown, classify)
+        }
+        "field_expression" => {
+            let Some(value) = node.child_by_field_name("value") else {
+                return Unknown;
+            };
+            if matches!(&src[value.byte_range()], "request" | "req" | "self.request") {
+                return Request;
+            }
+            if option_field(node, src) {
+                return Cli;
+            }
+            classify(value).max(Unknown)
+        }
+        "call_expression" => {
+            let (Some(func), Some(args)) = (
+                node.child_by_field_name("function"),
+                node.child_by_field_name("arguments"),
+            ) else {
+                return Unknown;
+            };
+            match &src[func.byte_range()] {
+                "std::env::args" | "std::env::args_os" | "env::args" | "env::args_os" => Cli,
+                "std::env::var" | "std::env::var_os" | "env::var" | "env::var_os"
+                    if args
+                        .named_child(0)
+                        .is_some_and(|n| n.kind() == "string_literal") =>
+                {
+                    Environment
+                }
+                "std::io::stdin" | "io::stdin" => External,
+                _ if func.kind() == "field_expression" => {
+                    let Some(value) = func.child_by_field_name("value") else {
+                        return Unknown;
+                    };
+                    let origin = classify(value);
+                    if func.child_by_field_name("field").is_some_and(|method| {
+                        matches!(
+                            &src[method.byte_range()],
+                            "unwrap"
+                                | "expect"
+                                | "as_str"
+                                | "as_ref"
+                                | "to_string"
+                                | "to_owned"
+                                | "nth"
+                                | "next"
+                        )
+                    }) {
+                        origin
+                    } else {
+                        origin.max(Unknown)
+                    }
+                }
+                _ => Unknown,
+            }
+        }
+        _ => Unknown,
+    }
+}
+
+// An options field converted for another helper isn't evidence of traversal.
+// Require a typed options parameter, not just a variable named `args`. Keep
+// filesystem calls and methods on the resulting path visible.
+fn forwards_option_path(node: tree_sitter::Node<'_>, src: &str) -> bool {
+    let Some(args) = node.parent().filter(|p| p.kind() == "arguments") else {
+        return false;
+    };
+    let Some(callee) = args
+        .parent()
+        .and_then(|call| call.child_by_field_name("function"))
+    else {
+        return false;
+    };
+    let function = &src[callee.byte_range()];
+    if function.contains("fs::")
+        || function.contains("File::")
+        || function.contains('.')
+        || last_path_segment(function).split('_').any(|part| {
+            matches!(
+                part,
+                "open"
+                    | "read"
+                    | "write"
+                    | "create"
+                    | "delete"
+                    | "remove"
+                    | "rename"
+                    | "copy"
+                    | "canonicalize"
+                    | "metadata"
+                    | "symlink"
+                    | "link"
+                    | "permissions"
+                    | "truncate"
+            )
+        })
+    {
+        return false;
+    }
+    true
+}
+
+fn option_field(node: tree_sitter::Node<'_>, src: &str) -> bool {
+    let mut field = node;
+    while field.kind() == "field_expression" {
+        let Some(value) = field.child_by_field_name("value") else {
+            return false;
+        };
+        field = value;
+    }
+    if field.kind() != "identifier" {
+        return false;
+    }
+    let name = &src[field.byte_range()];
+    let mut current = node;
+    while let Some(parent) = current.parent() {
+        match parent.kind() {
+            "function_item" => {
+                let Some(params) = parent.child_by_field_name("parameters") else {
+                    return false;
+                };
+                let mut cursor = params.walk();
+                return params.named_children(&mut cursor).any(|param| {
+                    param
+                        .child_by_field_name("pattern")
+                        .is_some_and(|p| &src[p.byte_range()] == name)
+                        && param.child_by_field_name("type").is_some_and(|ty| {
+                            let ty = &src[ty.byte_range()];
+                            ["Args", "Options", "Opts", "Cli"]
+                                .iter()
+                                .any(|suffix| ty.ends_with(suffix))
+                        })
+                });
+            }
+            "closure_expression" => return false,
+            "match_arm" | "for_expression" => {
+                if parent.child_by_field_name("pattern").is_none_or(|p| {
+                    src[p.byte_range()]
+                        .split(|c: char| !c.is_alphanumeric() && c != '_')
+                        .any(|s| s == name)
+                }) {
+                    return false;
+                }
+            }
+            "if_expression" | "while_expression" => {
+                if parent
+                    .child_by_field_name("condition")
+                    .is_none_or(|n| matches!(n.kind(), "let_condition" | "let_chain"))
+                {
+                    return false;
+                }
+            }
+            "block" => {
+                let mut prev = current.prev_named_sibling();
+                while let Some(stmt) = prev {
+                    if stmt.kind() == "let_declaration"
+                        && stmt
+                            .child_by_field_name("pattern")
+                            .is_some_and(|p| src[p.byte_range()].contains(name))
+                    {
+                        return false;
+                    }
+                    prev = stmt.prev_named_sibling();
+                }
+            }
+            _ => {}
+        }
+        current = parent;
+    }
+    false
+}
+
+// Inspecting a path's syntax is not a filesystem access. Do not exempt
+// operations like join, canonicalize or exists, or paths passed to other calls.
+fn is_lexical_path_use(node: tree_sitter::Node<'_>, src: &str) -> bool {
+    let Some(field) = node.parent().filter(|p| p.kind() == "field_expression") else {
+        return false;
+    };
+    field.child_by_field_name("value") == Some(node)
+        && field.child_by_field_name("field").is_some_and(|name| {
+            matches!(
+                &src[name.byte_range()],
+                "file_name"
+                    | "file_stem"
+                    | "extension"
+                    | "is_absolute"
+                    | "is_relative"
+                    | "has_root"
+                    | "display"
+                    | "starts_with"
+                    | "ends_with"
+            )
+        })
+}
+
 pub struct NoPathTraversal;
 
 impl_rule! {
@@ -648,6 +1006,7 @@ impl_rule! {
     fn check(_self, source, tree) {
 
         let mut findings = Vec::new();
+        let mut calls = None;
 
         walk_tree(tree.root_node(), source, &mut |node, src| {
             if node.kind() == "call_expression" {
@@ -661,19 +1020,42 @@ impl_rule! {
                     if tail == "Path::new" || tail == "PathBuf::from" {
                         if let Some(args) = node.child_by_field_name("arguments") {
                             if let Some(first_arg) = args.named_child(0) {
-                                if !arg_is_constant(first_arg, src) {
-                                    findings.push(make_finding(
-                                        _self.id(),
-                                        _self.severity(),
-                                        _self.cwe(),
-                                        &format!(
+                                if is_lexical_path_use(node, src) || constant_path(first_arg, src) {
+                                    return;
+                                }
+                                let stored = path_is_data(node, src);
+                                let mut origin = rust_input(first_arg, src, 0);
+                                let forwarded = !stored && origin == InputSource::Cli && forwards_option_path(node, src);
+                                let message;
+                                let mut finding = make_finding(
+                                    _self.id(),
+                                    if stored { Severity::Low } else { _self.severity() },
+                                    _self.cwe(),
+                                    if stored {
+                                        "Dynamic path stored or returned — check containment before filesystem access"
+                                    } else if forwarded {
+                                        "Options path forwarded to a helper — review containment at the filesystem boundary"
+                                    } else {
+                                        message = format!(
                                             "{} called with dynamic path — validate input to prevent path traversal",
                                             func_text
-                                        ),
-                                        node,
-                                        src,
-                                    ));
+                                        );
+                                        &message
+                                    },
+                                    node,
+                                    src,
+                                );
+                                if stored {
+                                    finding.tags.push("path-construction".into());
+                                } else if forwarded {
+                                    finding.tags.push("options-path".into());
+                                } else if calls.get_or_insert_with(|| LocalCalls::new(tree.root_node(), source))
+                                    .fixed(first_arg, |n| immutable_local(n, src)) {
+                                    finding.tags.push("fixed-helper".into());
+                                    origin = InputSource::Internal;
                                 }
+                                origin.annotate(&mut finding);
+                                findings.push(finding);
                             }
                         }
                     }
@@ -712,7 +1094,11 @@ fn is_rust_lib_path(path: &std::path::Path) -> bool {
     }
     // Test file naming conventions.
     let stem = file_name.strip_suffix(".rs").unwrap_or(file_name);
-    if stem.ends_with("_test") || stem.ends_with("_tests") || stem.starts_with("test_") {
+    if stem == "tests"
+        || stem.ends_with("_test")
+        || stem.ends_with("_tests")
+        || stem.starts_with("test_")
+    {
         return false;
     }
 
@@ -765,6 +1151,86 @@ fn is_inside_test_item(node: tree_sitter::Node<'_>, src: &str) -> bool {
     false
 }
 
+// fmt::Write for String never returns an I/O error. Only prove a direct
+// write!(buf, ...).unwrap() with a visible local String. A writer
+// parameter, a field, or a shadowing binding may be fallible.
+fn writes_to_local_string(method: tree_sitter::Node<'_>, src: &str) -> bool {
+    let Some(receiver) = method.child_by_field_name("value") else {
+        return false;
+    };
+    if receiver.kind() != "macro_invocation"
+        || !receiver
+            .child_by_field_name("macro")
+            .is_some_and(|name| matches!(&src[name.byte_range()], "write" | "writeln"))
+    {
+        return false;
+    }
+    let Some(tokens) = receiver.named_child(1) else {
+        return false;
+    };
+    if tokens.kind() != "token_tree" || tokens.has_error() {
+        return false;
+    }
+    let Some(args) = src.get(tokens.start_byte() + 1..tokens.end_byte().saturating_sub(1)) else {
+        return false;
+    };
+    let dst = args.split(',').next().unwrap_or_default().trim();
+    let dst = dst.strip_prefix("&mut ").unwrap_or(dst).trim();
+    local_binding(method, dst, src)
+        .and_then(|binding| binding.child_by_field_name("value"))
+        .and_then(|v| v.child_by_field_name("function"))
+        .is_some_and(|f| {
+            matches!(
+                last_two_path_segments(&src[f.byte_range()]),
+                "String::new" | "String::with_capacity" | "String::from"
+            )
+        })
+}
+
+// Validate rather than assuming a hardcoded regex is well formed. Bound
+// work on untrusted source, and don't guess at Rust escape decoding.
+fn valid_literal_regex(method: tree_sitter::Node<'_>, src: &str) -> bool {
+    let Some(call) = method.child_by_field_name("value") else {
+        return false;
+    };
+    if call.kind() != "call_expression"
+        || !call
+            .child_by_field_name("function")
+            .is_some_and(|f| matches!(&src[f.byte_range()], "Regex::new" | "regex::Regex::new"))
+    {
+        return false;
+    }
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let Some(arg) = args.named_child(0) else {
+        return false;
+    };
+    if args.named_child_count() != 1 || args.has_error() || arg.byte_range().len() > 4096 {
+        return false;
+    }
+    let text = &src[arg.byte_range()];
+    let pattern = match arg.kind() {
+        "raw_string_literal" if text.starts_with('r') => {
+            let Some((_, rest)) = text.split_once('"') else {
+                return false;
+            };
+            let Some((body, _)) = rest.rsplit_once('"') else {
+                return false;
+            };
+            body
+        }
+        "string_literal" if text.starts_with('"') && !text.contains('\\') => {
+            &text[1..text.len() - 1]
+        }
+        _ => return false,
+    };
+    regex::RegexBuilder::new(pattern)
+        .size_limit(256 * 1024)
+        .build()
+        .is_ok()
+}
+
 impl Rule for NoUnwrapInLib {
     fn id(&self) -> &str {
         "rs/no-unwrap-in-lib"
@@ -792,8 +1258,10 @@ impl Rule for NoUnwrapInLib {
                 if let Some(func) = node.child_by_field_name("function") {
                     let func_text = &src[func.byte_range()];
                     if func_text.ends_with(".unwrap") || func_text.ends_with(".expect") {
-                        // Skip unwraps inside `#[test]` / `#[cfg(test)]` items.
-                        if is_inside_test_item(node, src) {
+                        if is_inside_test_item(node, src)
+                            || writes_to_local_string(func, src)
+                            || valid_literal_regex(func, src)
+                        {
                             return;
                         }
                         let method = if func_text.ends_with(".unwrap") {

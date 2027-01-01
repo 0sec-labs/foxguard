@@ -28,6 +28,8 @@ rules:
 
   - id: cardano-haskell/partial-function
     pattern-regex: '\b(fromJust|head|tail|last|init|read|error|undefined)\b|!!|\b(Map|IntMap|HashMap)\s*\.\s*!'
+    # Subtract only the overlapping range, not code elsewhere on the same line.
+    pattern-not-regex: '"(?:[^"\\\n]|\\.)*"|--[^\n]*|(?s:\{-.*?-\})'
     message: Partial function; verify malformed or attacker-controlled input cannot trigger an uncaught exception.
     severity: WARNING
     languages: [haskell]

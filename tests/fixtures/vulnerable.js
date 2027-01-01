@@ -23,7 +23,7 @@ const el = document.getElementById("app");
 el.innerHTML = req.body.html;
 
 // 6. js/no-command-injection (Critical)
-exec(userInput);
+function launch(command) { exec(command); }
 
 // 7. js/no-document-write (High)
 document.write("<h1>Hello</h1>");

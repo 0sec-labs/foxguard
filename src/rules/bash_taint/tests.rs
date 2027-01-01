@@ -244,6 +244,89 @@ fn path_findings(src: &str) -> usize {
 }
 
 #[test]
+fn literal_helper_arguments_are_position_specific_and_path_only() {
+    let script = r#"#!/usr/bin/env bash
+show() {
+    local name="$1"
+    cat "$base/$name"
+    cp "$2" dest
+}
+show a.txt "$input" > output
+show "b.txt" "$other"
+"#;
+    let findings = run(script, &path_traversal_spec());
+    assert_eq!(
+        findings.iter().map(|f| f.sink_line).collect::<Vec<_>>(),
+        [5]
+    );
+    let command = "#!/bin/bash\nshow() { bash -c \"$1\"; }\nshow fixed\n";
+    assert_eq!(run(command, &command_injection_spec()).len(), 1);
+    for extra in [
+        "show \"$input\" fixed",
+        "show *.txt fixed",
+        "show",
+        "\"$which\" \"$input\"",
+        "source helpers.sh",
+        "export -f show",
+    ] {
+        assert_eq!(path_findings(&format!("{script}{extra}\n")), 2, "{extra}");
+    }
+    assert_eq!(path_findings("show() { cat \"$1\"; }\nshow fixed\n"), 1);
+    assert_eq!(
+        path_findings("#!/bin/bash\nshow() { shift; cat \"$1\"; }\nshow fixed \"$input\"\n"),
+        1
+    );
+    assert_eq!(
+        path_findings("#!/bin/bash\nshow() { cat \"${1:+$2}\"; }\nshow fixed \"$input\"\n"),
+        1
+    );
+}
+
+#[test]
+fn helper_cleanup_is_not_dispatch_but_arbitrary_traps_and_dynamic_arguments_are() {
+    let src = "#!/bin/bash\nshow() { cat \"$1\"; }\nshow fixed\n";
+    assert_eq!(
+        path_findings(&format!("{src}trap 'rm -rf \"$tmp\"' EXIT\n")),
+        0
+    );
+    for statement in [
+        "trap 'show \"$input\"' EXIT",
+        "trap 'rm -rf \"$tmp\"; show \"$input\"' EXIT",
+        "show \"$input\"",
+    ] {
+        assert_eq!(path_findings(&format!("{src}{statement}\n")), 1);
+    }
+    for statement in [
+        r#"TOOL="${1:-cat}""#,
+        r#"TOOL="${TOOL:-show}""#,
+        r#"TOOL="${TOOL:-$(choose)}""#,
+    ] {
+        let script = format!("{src}{statement}\n\"$TOOL\" \"$input\"\n");
+        let tree = parse_file(&script, Language::Bash).unwrap();
+        let mut review = HashMap::new();
+        let raw = analyze_with_calls(
+            tree.root_node(),
+            &script,
+            &path_traversal_spec(),
+            Some(&mut review),
+        );
+        assert_eq!(raw.len(), 1);
+        assert!(review.is_empty(), "{statement}");
+    }
+}
+
+#[test]
+fn count_options_are_not_paths_but_extra_operands_are() {
+    for cmd in ["head -n", "tail -c", "tail --lines", "head --bytes"] {
+        assert_eq!(path_findings(&format!("{cmd} \"$1\" fixed\n")), 0);
+        assert_eq!(path_findings(&format!("{cmd} \"$1\" \"$2\"\n")), 1);
+        assert_eq!(path_findings(&format!("{cmd} $1 fixed\n")), 1);
+        assert_eq!(path_findings(&format!("{cmd} \"$@\" fixed\n")), 1);
+    }
+    assert_eq!(path_findings("tail -- -n \"$1\"\n"), 1);
+}
+
+#[test]
 fn issue_repro_prefix_guard_clears_path_taint() {
     let src = r#"
 remove_scratch() {

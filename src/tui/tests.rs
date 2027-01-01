@@ -31,6 +31,7 @@ fn install_result(app: &mut TuiApp, result: TuiExecution) {
 fn tui_args_for(path: String) -> TuiArgs {
     TuiArgs {
         path,
+        profile: None,
         config: None,
         severity: None,
         rules: None,
@@ -265,6 +266,7 @@ fn open_command_spec_uses_vim_line_format() {
 fn tui_app_starts_on_launch_screen_without_scanning() {
     let app = TuiApp::new(TuiArgs {
         path: ".".to_string(),
+        profile: None,
         config: None,
         severity: None,
         rules: None,
@@ -288,6 +290,7 @@ fn tui_app_starts_on_launch_screen_without_scanning() {
 fn launch_key_enter_starts_selected_mode() {
     let mut app = TuiApp::new(TuiArgs {
         path: ".".to_string(),
+        profile: None,
         config: None,
         severity: None,
         rules: None,
@@ -719,6 +722,7 @@ fn stale_source_context_worker_messages_are_ignored() {
 fn handle_key_maps_enter_to_open_selected() {
     let mut app = TuiApp::new(TuiArgs {
         path: ".".to_string(),
+        profile: None,
         config: None,
         severity: None,
         rules: None,
@@ -742,6 +746,7 @@ fn handle_key_maps_enter_to_open_selected() {
 fn handle_key_blocks_rescan_while_scan_is_running() {
     let mut app = TuiApp::new(TuiArgs {
         path: ".".to_string(),
+        profile: None,
         config: None,
         severity: None,
         rules: None,
@@ -856,6 +861,7 @@ fn available_open_focuses_include_description_only_source_and_sink() {
 fn cycle_open_focus_advances_through_available_targets() {
     let mut app = TuiApp::new(TuiArgs {
         path: ".".to_string(),
+        profile: None,
         config: None,
         severity: None,
         rules: None,
@@ -929,6 +935,7 @@ fn cycle_open_focus_advances_through_available_targets() {
 fn handle_key_maps_tab_to_cycle_open_focus() {
     let mut app = TuiApp::new(TuiArgs {
         path: ".".to_string(),
+        profile: None,
         config: None,
         severity: None,
         rules: None,
@@ -951,6 +958,7 @@ fn handle_key_maps_tab_to_cycle_open_focus() {
 fn open_action_menu_is_available_in_scan_mode() {
     let mut app = TuiApp::new(TuiArgs {
         path: ".".to_string(),
+        profile: None,
         config: None,
         severity: None,
         rules: None,
@@ -1026,6 +1034,7 @@ fn open_action_menu_is_available_in_scan_mode() {
 fn open_action_menu_is_available_in_secrets_mode() {
     let mut app = TuiApp::new(TuiArgs {
         path: ".".to_string(),
+        profile: None,
         config: None,
         severity: None,
         rules: None,
@@ -1100,6 +1109,7 @@ fn open_action_menu_is_available_in_secrets_mode() {
 fn handle_action_menu_enter_applies_selected_action() {
     let mut app = TuiApp::new(TuiArgs {
         path: ".".to_string(),
+        profile: None,
         config: None,
         severity: None,
         rules: None,
@@ -1257,6 +1267,7 @@ fn confidence_badge_renders_for_partial_confidence() {
 fn cycle_session_min_confidence_advances_through_presets() {
     let mut app = TuiApp::new(TuiArgs {
         path: ".".to_string(),
+        profile: None,
         config: None,
         severity: None,
         rules: None,
@@ -1286,6 +1297,7 @@ fn cycle_session_min_confidence_advances_through_presets() {
 fn cycle_sort_mode_toggles_between_severity_and_confidence() {
     let mut app = TuiApp::new(TuiArgs {
         path: ".".to_string(),
+        profile: None,
         config: None,
         severity: None,
         rules: None,
@@ -1311,6 +1323,7 @@ fn cycle_sort_mode_toggles_between_severity_and_confidence() {
 fn handle_key_binds_c_to_confidence_and_shift_c_to_sort() {
     let mut app = TuiApp::new(TuiArgs {
         path: ".".to_string(),
+        profile: None,
         config: None,
         severity: None,
         rules: None,
@@ -1400,6 +1413,7 @@ fn confidence_sort_places_high_confidence_before_low_regardless_of_severity() {
 fn session_confidence_filter_hides_low_confidence_findings() {
     let mut app = TuiApp::new(TuiArgs {
         path: ".".to_string(),
+        profile: None,
         config: None,
         severity: None,
         rules: None,
@@ -1482,6 +1496,7 @@ fn session_confidence_filter_hides_low_confidence_findings() {
 fn open_action_menu_in_scan_mode_exposes_new_triage_actions() {
     let mut app = TuiApp::new(TuiArgs {
         path: ".".to_string(),
+        profile: None,
         config: None,
         severity: None,
         rules: None,
@@ -1555,6 +1570,7 @@ fn apply_action_lower_severity_writes_override_and_replaces() {
     let repo = tempfile::TempDir::new().expect("tempdir");
     let mut app = TuiApp::new(TuiArgs {
         path: repo.path().display().to_string(),
+        profile: None,
         config: None,
         severity: None,
         rules: None,
@@ -1632,6 +1648,7 @@ fn apply_action_disable_rule_globally_appends_and_detects_duplicate() {
     let repo = tempfile::TempDir::new().expect("tempdir");
     let mut app = TuiApp::new(TuiArgs {
         path: repo.path().display().to_string(),
+        profile: None,
         config: None,
         severity: None,
         rules: None,
@@ -1866,6 +1883,7 @@ fn app_with_single_finding(
 fn tui_app_with_findings(findings: Vec<Finding>) -> TuiApp {
     let mut app = TuiApp::new(TuiArgs {
         path: ".".to_string(),
+        profile: None,
         config: None,
         severity: None,
         rules: None,
@@ -2058,6 +2076,7 @@ fn export_menu_opens_when_results_exist() {
 fn export_menu_noop_without_results() {
     let mut app = TuiApp::new(TuiArgs {
         path: ".".to_string(),
+        profile: None,
         config: None,
         severity: None,
         rules: None,

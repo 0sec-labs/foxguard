@@ -538,6 +538,7 @@ fn run_init(args: &InitArgs) -> i32 {
     if !args.no_baseline {
         let baseline_args = BaselineArgs {
             scan: BaselineScanArgs {
+                profile: None,
                 path: args.path.clone(),
                 config: None,
                 format: OutputFormat::Json,

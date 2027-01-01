@@ -1,8 +1,8 @@
 //! Fail-closed allowlist and fixed-prefix guards for the Bash taint engine.
 
 use super::{
-    bash_taint_path_sinks, bash_taint_url_sinks, command_name, guarded_variable_name,
-    last_named_child, node_text, only_named_child, NodeMatcher, TaintSpec,
+    bash_taint_url_sinks, command_name, guarded_variable_name, last_named_child, node_text,
+    only_named_child, path_sinks_only, NodeMatcher, TaintSpec,
 };
 use std::collections::HashSet;
 use tree_sitter::Node;
@@ -53,7 +53,7 @@ fn guard_scope(spec: &TaintSpec) -> GuardScope {
             && sinks.iter().all(|n| set.iter().any(|s| s == n))
     };
     GuardScope {
-        path: all_in(bash_taint_path_sinks()),
+        path: path_sinks_only(spec),
         url: all_in(bash_taint_url_sinks()),
     }
 }

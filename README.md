@@ -257,6 +257,32 @@ foxguard --rules ./semgrep-rules .
 
 SCA supports `Cargo.lock`, `package-lock.json`, `pnpm-lock.yaml`, `requirements.txt`, `poetry.lock`, and `Pipfile.lock`. The PQC audit is a two-sided scorecard: it flags quantum-vulnerable primitives (RSA, ECDSA/DSA, ECDH/DH) with CNSA 2.0 migration deadlines, and it also detects post-quantum algorithms already in use (ML-KEM, ML-DSA, SLH-DSA, FN-DSA, HQC, and hybrids like X25519MLKEM768) as informational, quantum-resistant inventory — reporting a migration-readiness percentage. Both sides export to a CycloneDX 1.6 CBOM, where post-quantum algorithms appear as quantum-resistant assets rather than vulnerabilities.
 
+## Reporting profiles
+
+`foxguard .` uses **default** for everyday review. **Strict** restores the full
+pre-profile report, including test findings at low severity and review-only
+checks. Both analyze the same files. The profile controls reports, exit status,
+fixes and baseline contents, not just terminal formatting.
+
+```sh
+foxguard --profile strict .
+foxguard diff main --profile strict
+foxguard baseline --profile strict
+foxguard tui --profile strict
+```
+
+Set `scan.profile: strict` in `.foxguard.yml` to make it persistent. A CLI
+`--profile default` or `--profile strict` overrides the file. Existing severity,
+confidence, suppression and baseline filters still apply in either profile.
+Use the same profile to generate and consume a baseline.
+
+Default omits implicit test-source findings and [review-only checks](./docs/precision.md#reporting-profiles),
+not every low-severity result. Explicit rule selections, severity overrides and
+external rules stay visible. Set `scan.test_code` to `low`, `keep` or `skip`
+to choose how test findings are handled independently. Dedicated `secrets`,
+`sca` and `pqc` audits are unchanged. PR policy scans default to strict; the
+GitHub App explicitly requests strict for its policy evaluation.
+
 ## Configuration
 
 foxguard auto-discovers `.foxguard.yml` from the scan path upward.

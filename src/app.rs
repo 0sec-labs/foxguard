@@ -2,7 +2,9 @@ use crate::baseline::{
     compare_with_baseline_at_root, load_baseline, suppress_with_baseline_at_root,
     write_baseline_at_root, BaselineComparison, BaselineFile,
 };
-use crate::cli::{DiffArgs, OutputFormat, PrSecurityPolicyArgs, ScanArgs, SecretsArgs, TuiArgs};
+use crate::cli::{
+    DiffArgs, OutputFormat, PrSecurityPolicyArgs, ScanArgs, ScanProfile, SecretsArgs, TuiArgs,
+};
 use crate::config::{
     apply_scan_defaults, apply_secrets_defaults, apply_severity_overrides, config_root_for_scan,
     load_for_scan, secret_scan_thresholds, suppress_with_patterns, suppress_with_scan_ignores,
@@ -91,6 +93,7 @@ pub struct TuiExecution {
 enum BaselineMode {
     Suppress,
     Compare,
+    Capture,
 }
 
 impl BaselineMode {
@@ -101,7 +104,7 @@ impl BaselineMode {
         identity_root: &Path,
     ) -> (Vec<Finding>, Option<BaselineComparison>) {
         match self {
-            Self::Suppress => (
+            Self::Suppress | Self::Capture => (
                 suppress_with_baseline_at_root(findings, baseline, identity_root),
                 None,
             ),
@@ -161,9 +164,10 @@ fn scan_targets_pr_policy_root(scan_path: &Path, config_path: Option<&str>) -> b
 }
 
 pub fn scan_findings_resolved(scan: ScanArgs) -> Result<ScanResult, String> {
-    let (execution, _) = execute_scan_resolved(scan, BaselineMode::Suppress)?;
+    let (execution, _) = execute_scan_resolved(scan, BaselineMode::Capture)?;
     Ok(ScanResult {
         findings: execution.findings,
+        eval_digests: Default::default(),
         files_scanned: execution.files_scanned,
         stats: execution.stats,
         duration: execution.duration,
@@ -188,6 +192,9 @@ fn execute_scan_resolved(
         &scan.pr_security_policy,
         scan.github_pr.is_some(),
     )?;
+    let profile = scan
+        .profile
+        .unwrap_or_else(|| profile_for_policy(requested_pr_security_policy.is_some()));
     let full_repository_scan = requested_pr_security_policy.is_some()
         && !change_limited
         && scan_targets_pr_policy_root(Path::new(&scan.path), scan.config.as_deref());
@@ -206,7 +213,8 @@ fn execute_scan_resolved(
     };
     let identity_root = finding_identity_root(Path::new(&scan.path), config.as_ref());
 
-    let mut registry = build_registry(scan.no_builtins, scan.rules.as_deref())?;
+    let (mut registry, mut external_rule_ids) =
+        build_registry(scan.no_builtins, scan.rules.as_deref())?;
     registry.set_secret_thresholds(secret_scan_thresholds(config.as_ref()));
     let (mut coccinelle_rules, mut coccinelle_notices) = match scan.rules.as_deref() {
         Some(rules_path) => coccinelle::load_coccinelle_rules(Path::new(rules_path)),
@@ -245,13 +253,13 @@ fn execute_scan_resolved(
         (scan.file_timeout > 0).then(|| std::time::Duration::from_secs(scan.file_timeout)),
     );
     let targets = plan.paths();
-    let coccinelle_rule_ids = coccinelle::rule_ids(&coccinelle_rules);
-    let codeql_rule_ids = codeql::rule_ids(&codeql_rules);
+    external_rule_ids.extend(coccinelle::rule_ids(&coccinelle_rules));
+    external_rule_ids.extend(codeql::rule_ids(&codeql_rules));
 
     // In PQ mode, filter to only PQ-related rules
     let pq_enable: Vec<String>;
     let rule_filter_unknown = if scan.pq_mode {
-        pq_enable = collect_pq_rule_ids(&registry, &coccinelle_rule_ids, &codeql_rule_ids);
+        pq_enable = collect_pq_rule_ids(&registry, &external_rule_ids);
         if pq_enable.is_empty() {
             eprintln!(
                 "Warning: no PQ rules registered in this build. \
@@ -260,7 +268,6 @@ fn execute_scan_resolved(
         }
         coccinelle::apply_rule_filter(&mut coccinelle_rules, &pq_enable, &[]);
         codeql::apply_rule_filter(&mut codeql_rules, &pq_enable, &[]);
-        let external_rule_ids = external_rule_ids(&coccinelle_rule_ids, &codeql_rule_ids);
         registry.apply_rule_filter_with_known(&pq_enable, &[], &external_rule_ids)
     } else if let Some(config) = config.as_ref() {
         coccinelle::apply_rule_filter(
@@ -273,14 +280,12 @@ fn execute_scan_resolved(
             &config.scan.enable_rules,
             &config.scan.disable_rules,
         );
-        let external_rule_ids = external_rule_ids(&coccinelle_rule_ids, &codeql_rule_ids);
         registry.apply_rule_filter_with_known(
             &config.scan.enable_rules,
             &config.scan.disable_rules,
             &external_rule_ids,
         )
     } else {
-        let external_rule_ids = external_rule_ids(&coccinelle_rule_ids, &codeql_rule_ids);
         registry.apply_rule_filter_with_known(&[], &[], &external_rule_ids)
     };
 
@@ -294,6 +299,7 @@ fn execute_scan_resolved(
             ScanResult {
                 findings: Vec::new(),
                 files_scanned: 0,
+                eval_digests: Default::default(),
                 stats: ScanStats::default(),
                 duration: std::time::Duration::default(),
             },
@@ -476,7 +482,17 @@ fn execute_scan_resolved(
     findings = suppress_with_scan_ignores(findings, config.as_ref(), &identity_root);
     findings = suppress_with_patterns(findings, config.as_ref());
 
-    if let Some(ref path) = scan.write_baseline {
+    if !scan.pq_mode {
+        apply_profile(
+            &mut findings,
+            profile,
+            config.as_ref(),
+            &external_rule_ids,
+            &mut notices,
+        );
+    }
+
+    if let Some(path) = &scan.write_baseline {
         write_baseline_at_root(Path::new(path), &findings, &identity_root)?;
         notices.push(format!("Wrote baseline to {}", path));
     }
@@ -486,8 +502,20 @@ fn execute_scan_resolved(
         None => None,
     };
 
-    let (findings, baseline_comparison) =
+    // Baselines must match each path independently, even if a mirror is
+    // created or deleted. Group only the remaining report, never the input.
+    let capture = matches!(baseline_mode, BaselineMode::Capture);
+    let (mut findings, baseline_comparison) =
         baseline_mode.apply(findings, baseline.as_ref(), &identity_root);
+    if !capture && baseline_comparison.is_none() {
+        group_eval_mirrors(
+            &mut findings,
+            &result.eval_digests,
+            profile,
+            config.as_ref(),
+            &mut notices,
+        );
+    }
 
     if files_scanned == 0 && coccinelle_candidate_files == 0 && codeql_candidate_rules == 0 {
         if stats.files_discovered == 0 {
@@ -616,7 +644,7 @@ pub fn execute_diff(args: &DiffArgs) -> Result<DiffExecution, String> {
         .severity
         .or_else(|| config_scan.and_then(|scan_config| scan_config.severity));
     let min_confidence = config_scan.and_then(|scan_config| scan_config.min_confidence);
-    let mut registry = build_registry(no_builtins, rules_path)?;
+    let (mut registry, mut external_rule_ids) = build_registry(no_builtins, rules_path)?;
     registry.set_secret_thresholds(secret_scan_thresholds(config.as_ref()));
     let (mut coccinelle_rules, mut coccinelle_notices) = match rules_path {
         Some(rules_path) => coccinelle::load_coccinelle_rules(Path::new(rules_path)),
@@ -630,9 +658,8 @@ pub fn execute_diff(args: &DiffArgs) -> Result<DiffExecution, String> {
     } else {
         Vec::new()
     };
-    let coccinelle_rule_ids = coccinelle::rule_ids(&coccinelle_rules);
-    let codeql_rule_ids = codeql::rule_ids(&codeql_rules);
-    let external_rule_ids = external_rule_ids(&coccinelle_rule_ids, &codeql_rule_ids);
+    external_rule_ids.extend(coccinelle::rule_ids(&coccinelle_rules));
+    external_rule_ids.extend(codeql::rule_ids(&codeql_rules));
     let rule_filter_unknown = if let Some(config) = config.as_ref() {
         coccinelle::apply_rule_filter(
             &mut coccinelle_rules,
@@ -739,6 +766,25 @@ pub fn execute_diff(args: &DiffArgs) -> Result<DiffExecution, String> {
     diff_result.new_findings =
         suppress_with_scan_ignores(diff_result.new_findings, config.as_ref(), &identity_root);
     diff_result.new_findings = suppress_with_patterns(diff_result.new_findings, config.as_ref());
+    let profile = args
+        .profile
+        .or_else(|| config_scan.and_then(|s| s.profile))
+        .unwrap_or_else(|| profile_for_policy(pr_security_policy_not_evaluated.is_some()));
+    apply_profile(
+        &mut diff_result.new_findings,
+        profile,
+        config.as_ref(),
+        &external_rule_ids,
+        &mut notices,
+    );
+
+    group_eval_mirrors(
+        &mut diff_result.new_findings,
+        &scan_result.eval_digests,
+        profile,
+        config.as_ref(),
+        &mut notices,
+    );
 
     notices.push(format!(
         "foxguard diff vs {}: {} new issue{} ({} total, {} existing)",
@@ -894,6 +940,7 @@ pub fn execute_tui(args: &TuiArgs) -> Result<TuiExecution, String> {
 
 fn tui_scan_args(args: &TuiArgs) -> ScanArgs {
     ScanArgs {
+        profile: args.profile,
         views: Default::default(),
         path: args.path.clone(),
         config: args.config.clone(),
@@ -929,6 +976,7 @@ fn tui_scan_args(args: &TuiArgs) -> ScanArgs {
 
 fn tui_diff_args(args: &TuiArgs, target: &str) -> DiffArgs {
     DiffArgs {
+        profile: args.profile,
         views: Default::default(),
         target: target.to_string(),
         path: args.path.clone(),
@@ -988,8 +1036,7 @@ fn finding_identity_root(scan_path: &Path, config: Option<&FoxguardConfig>) -> P
 
 fn collect_pq_rule_ids(
     registry: &RuleRegistry,
-    coccinelle_rule_ids: &HashSet<String>,
-    codeql_rule_ids: &HashSet<String>,
+    external_rule_ids: &HashSet<String>,
 ) -> Vec<String> {
     let mut ids: Vec<String> = registry
         .all_rules()
@@ -998,12 +1045,7 @@ fn collect_pq_rule_ids(
         .filter(|id| is_pq_rule_id(id))
         .collect();
 
-    for id in coccinelle_rule_ids {
-        if is_pq_rule_id(id) && !ids.iter().any(|existing| existing == id) {
-            ids.push(id.clone());
-        }
-    }
-    for id in codeql_rule_ids {
+    for id in external_rule_ids {
         if is_pq_rule_id(id) && !ids.iter().any(|existing| existing == id) {
             ids.push(id.clone());
         }
@@ -1012,16 +1054,145 @@ fn collect_pq_rule_ids(
     ids
 }
 
-fn external_rule_ids(
-    coccinelle_rule_ids: &HashSet<String>,
-    codeql_rule_ids: &HashSet<String>,
-) -> HashSet<String> {
-    let mut ids = coccinelle_rule_ids.clone();
-    ids.extend(codeql_rule_ids.iter().cloned());
-    ids
+// A PR gate must not silently lose coverage when upgrading the scanner.
+fn profile_for_policy(pr_policy: bool) -> ScanProfile {
+    if pr_policy {
+        ScanProfile::Strict
+    } else {
+        ScanProfile::Default
+    }
 }
 
-fn build_registry(no_builtins: bool, rules: Option<&str>) -> Result<RuleRegistry, String> {
+// Identical source, basename and location are required: a common line such
+// as eval(input) in otherwise different programs must never be collapsed.
+// Independent taint traces remain separate. Keep descriptions fingerprint-stable.
+fn group_eval_mirrors(
+    findings: &mut Vec<Finding>,
+    digests: &HashMap<String, [u8; 32]>,
+    profile: ScanProfile,
+    config: Option<&FoxguardConfig>,
+    notices: &mut Vec<String>,
+) {
+    if profile == ScanProfile::Strict
+        || digests.len() < 2
+        || config.is_some_and(|c| {
+            !c.scan.enable_rules.is_empty() || c.scan.severity_overrides.contains_key("js/no-eval")
+        })
+    {
+        return;
+    }
+    let mut first = std::collections::BTreeMap::new();
+    let mut announced = HashSet::new();
+    let mut kept = 0;
+    for i in 0..findings.len() {
+        let (prior, rest) = findings.split_at_mut(i);
+        let f = &rest[0];
+        if f.rule_id == "js/no-eval" {
+            if let Some((path, digest)) = digests.get_key_value(&f.file) {
+                let key = (
+                    Path::new(path).file_name(),
+                    digest,
+                    f.line,
+                    f.column,
+                    f.severity,
+                );
+                let original = *first.entry(key).or_insert(kept);
+                if original < kept {
+                    let primary = &mut prior[original];
+                    primary.tags.push(format!("mirror:{}", f.file));
+                    if announced.insert(path) {
+                        notices.push(format!(
+                            "Identical js/no-eval sites in {:?} are shown under {:?}; use --profile strict for separate locations.",
+                            path, primary.file
+                        ));
+                    }
+                    continue;
+                }
+            }
+        }
+        if kept != i {
+            findings.swap(kept, i);
+        }
+        kept += 1;
+    }
+    findings.truncate(kept);
+}
+
+// A low score on its own does not make an operation review-only. In
+// particular, preserve taint traces, destructive operations and external rules.
+fn review_only_input(f: &Finding) -> bool {
+    f.tags.iter().any(|t| {
+        matches!(
+            (f.rule_id.as_str(), t.as_str()),
+            (
+                "rs/no-path-traversal"
+                    | "rs/no-ssrf"
+                    | "py/no-path-traversal"
+                    | "py/no-ssrf"
+                    | "js/no-path-traversal"
+                    | "js/no-ssrf",
+                "fixed-helper"
+            ) | ("rs/no-path-traversal", "path-construction" | "options-path")
+                | (
+                    "js/no-ssrf" | "py/no-ssrf",
+                    "source:cli" | "source:environment"
+                )
+                | (
+                    "js/no-path-traversal" | "py/no-path-traversal",
+                    "configured-read"
+                )
+                | (
+                    "bash/taint-path-traversal" | "bash/taint-ssrf",
+                    "indirect-helper" | "fixed-helper"
+                )
+        )
+    })
+}
+
+fn apply_profile(
+    findings: &mut Vec<Finding>,
+    profile: ScanProfile,
+    config: Option<&FoxguardConfig>,
+    external_rule_ids: &HashSet<String>,
+    notices: &mut Vec<String>,
+) {
+    let scan = config.map(|c| &c.scan);
+    // An explicit allowlist already restricted the registry to requested rules.
+    if profile == ScanProfile::Strict || scan.is_some_and(|s| !s.enable_rules.is_empty()) {
+        return;
+    }
+
+    let before = findings.len();
+    let implicit_tests = scan.is_none_or(|s| s.test_code.is_none());
+    findings.retain(|f| {
+        let id = f.rule_id.as_str();
+        // Filter individual review notes, never an entire severity or CWE.
+        // In particular an unsafe block and a transmute can share a line.
+        let review_only = id.starts_with("hygiene/")
+            || matches!(
+                id,
+                "rs/unsafe-block"
+                    | "rs/no-unwrap-in-lib"
+                    | "semgrep/cardano-haskell/partial-function"
+                    | "semgrep/cardano-haskell/lazy-eval-dos"
+            )
+            || review_only_input(f);
+        let test = implicit_tests && f.tags.iter().any(|t| t == crate::config::TEST_CODE_TAG);
+        !(review_only || test)
+            || external_rule_ids.contains(id)
+            || scan.is_some_and(|s| s.severity_overrides.contains_key(id))
+            || id == crate::deps::OSV_RULE_ID
+    });
+    let omitted = before - findings.len();
+    if omitted > 0 {
+        notices.push(format!("Default profile omitted {omitted} test or review-only finding(s); use --profile strict to include them."));
+    }
+}
+
+fn build_registry(
+    no_builtins: bool,
+    rules: Option<&str>,
+) -> Result<(RuleRegistry, HashSet<String>), String> {
     validate_rules_path(rules)?;
 
     // `RuleRegistry::new()` registers both the hand-written Rust rules and
@@ -1037,16 +1208,17 @@ fn build_registry(no_builtins: bool, rules: Option<&str>) -> Result<RuleRegistry
         RuleRegistry::new()
     };
 
-    // `--rules <path>` still loads additional external packs on top of the
-    // bundled set; semantics unchanged.
+    // External packs are explicitly requested, unlike embedded YAML rules.
+    let mut external_rule_ids = HashSet::new();
     if let Some(rules_path) = rules {
         let semgrep_rules = load_semgrep_rules(Path::new(rules_path));
         for rule in semgrep_rules {
+            external_rule_ids.insert(rule.id().to_owned());
             registry.register(rule);
         }
     }
 
-    Ok(registry)
+    Ok((registry, external_rule_ids))
 }
 
 fn validate_root_path(path: &str) -> Result<(), String> {
@@ -1069,8 +1241,8 @@ fn validate_rules_path(rules: Option<&str>) -> Result<(), String> {
 
 /// Keep one finding per rule, file and line: two sinks of one rule on the same
 /// line (or two paths into one sink) are one thing to fix, and report
-/// consumers that key on rule and line otherwise show duplicates. The first
-/// finding in report order wins, except that a higher severity replaces it.
+/// consumers that key on rule and line otherwise show duplicates. For equal
+/// severities don't let a review-only input hide a stronger sink on that line.
 fn dedupe_same_rule_and_line(findings: &mut Vec<Finding>) {
     let mut index: HashMap<(String, String, usize), usize> = HashMap::new();
     let mut kept: Vec<Finding> = Vec::with_capacity(findings.len());
@@ -1078,7 +1250,12 @@ fn dedupe_same_rule_and_line(findings: &mut Vec<Finding>) {
         let key = (finding.rule_id.clone(), finding.file.clone(), finding.line);
         match index.get(&key) {
             Some(&i) => {
-                if finding.severity > kept[i].severity {
+                let previous = &kept[i];
+                if finding.severity > previous.severity
+                    || (finding.severity == previous.severity
+                        && (!review_only_input(&finding), finding.confidence)
+                            > (!review_only_input(previous), previous.confidence))
+                {
                     kept[i] = finding;
                 }
             }
@@ -1202,7 +1379,7 @@ mod tests {
             "kernel/non-pq-cocci".to_string(),
         ]);
 
-        let ids = collect_pq_rule_ids(&registry, &coccinelle_rule_ids, &HashSet::new());
+        let ids = collect_pq_rule_ids(&registry, &coccinelle_rule_ids);
 
         assert!(ids.contains(&"kernel/pq-vulnerable-cocci".to_string()));
         assert!(!ids.contains(&"kernel/non-pq-cocci".to_string()));
@@ -1343,6 +1520,7 @@ mod tests {
         std::fs::write(repo.join("app.py"), "print('after')\n").expect("modify source file");
 
         let result = execute_diff(&DiffArgs {
+            profile: None,
             views: Default::default(),
             target: "HEAD".to_string(),
             path: repo.to_string_lossy().into_owned(),

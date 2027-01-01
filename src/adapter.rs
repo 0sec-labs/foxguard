@@ -1,7 +1,7 @@
 use crate::app::{execute_diff, execute_scan, execute_secrets};
 use crate::cli::{
-    ChangeModeArgs, DiffArgs, OutputFormat, PrSecurityPolicyArgs, ScanArgs, SecretsArgs,
-    SeverityFilter,
+    ChangeModeArgs, DiffArgs, OutputFormat, PrSecurityPolicyArgs, ScanArgs, ScanProfile,
+    SecretsArgs, SeverityFilter,
 };
 use crate::pr_policy::{
     evaluate, PrPolicyNotEvaluated, PrPolicyReport, PrSecurityPolicy, PrSecurityPolicyInput,
@@ -70,6 +70,8 @@ pub struct AdapterRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub severity: Option<Severity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ScanProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_security_policy: Option<PrSecurityPolicyInput>,
@@ -109,6 +111,7 @@ impl AdapterRequest {
             workspace_root: None,
             base: None,
             severity: None,
+            profile: None,
             config: None,
             pr_security_policy: None,
             rules: None,
@@ -406,6 +409,7 @@ fn diff_response(request: &AdapterRequest) -> AdapterResponse {
 
 fn adapter_diff_args(request: &AdapterRequest, path: &str, base: &str) -> DiffArgs {
     DiffArgs {
+        profile: request.profile,
         views: Default::default(),
         target: base.to_string(),
         path: resolve_workspace_path(path, request.workspace_root.as_deref()),
@@ -467,6 +471,7 @@ fn suppress_response(request: &AdapterRequest) -> AdapterResponse {
 
 fn scan_args(request: &AdapterRequest, path: String, pq_mode: bool) -> ScanArgs {
     ScanArgs {
+        profile: request.profile,
         views: Default::default(),
         path,
         config: resolve_optional_workspace_path(

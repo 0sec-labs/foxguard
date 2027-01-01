@@ -4,11 +4,15 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use crate::impl_rule;
+use crate::rules::common::InputSource;
 use crate::rules::common::{
     get_source_line, hardcoded_secret_re, is_high_signal_secret_name, is_secret_value_long_enough,
     looks_like_secret_value, make_finding, walk_tree,
 };
-use crate::rules::javascript_precision::{eval_arg_is_generated_math, path_arg_is_guarded};
+use crate::rules::javascript_precision::{
+    eval_arg_is_generated_math, eval_cannot_execute, path_arg_is_guarded,
+};
+use crate::rules::local_calls::LocalCalls;
 use crate::rules::FileContext;
 use crate::{Finding, Language, Severity};
 
@@ -117,6 +121,9 @@ struct JsBindings<'tree, 'source> {
     source: &'source str,
     bindings: Vec<JsBinding<'tree>>,
     regexp_unmodified: bool,
+    process_unmodified: bool,
+    process_inputs_unmodified: bool,
+    url_unmodified: bool,
 }
 
 fn walk_js_nodes<'tree>(
@@ -172,6 +179,9 @@ impl<'tree, 'source> JsBindings<'tree, 'source> {
             source,
             bindings: Vec::new(),
             regexp_unmodified: true,
+            process_unmodified: true,
+            process_inputs_unmodified: true,
+            url_unmodified: true,
         };
         walk_js_nodes(root, &mut |node| match node.kind() {
             "variable_declarator" => {
@@ -237,6 +247,34 @@ impl<'tree, 'source> JsBindings<'tree, 'source> {
         // Reject writes even to an apparent const (invalid/recovered source).
         // Mutable declarations already have no usable value.
         walk_js_nodes(root, &mut |node| {
+            if node.kind() == "member_expression"
+                && matches!(&source[node.byte_range()], "process.argv" | "process.env")
+            {
+                // An escaped array/environment, or a mutating method, can
+                // replace configured values with data from another source.
+                if let Some(parent) = node.parent() {
+                    let reader =
+                        matches!(parent.kind(), "subscript_expression" | "member_expression")
+                            && parent.child_by_field_name("object") == Some(node);
+                    let mutator = parent.child_by_field_name("property").is_some_and(|p| {
+                        matches!(
+                            &source[p.byte_range()],
+                            "push"
+                                | "pop"
+                                | "shift"
+                                | "unshift"
+                                | "splice"
+                                | "sort"
+                                | "reverse"
+                                | "fill"
+                                | "copyWithin"
+                        )
+                    });
+                    if !reader || mutator {
+                        result.process_inputs_unmodified = false;
+                    }
+                }
+            }
             let written = match node.kind() {
                 "assignment_expression" | "augmented_assignment_expression" => {
                     node.child_by_field_name("left")
@@ -269,6 +307,24 @@ impl<'tree, 'source> JsBindings<'tree, 'source> {
                         || (global_object && (regexp_property || regexp_index))
                     {
                         result.regexp_unmodified = false;
+                    }
+                    if &source[name.byte_range()] == "URL"
+                        || (global_object
+                            && (name.child_by_field_name("index").is_some()
+                                || name
+                                    .child_by_field_name("property")
+                                    .is_some_and(|p| &source[p.byte_range()] == "URL")))
+                    {
+                        result.url_unmodified = false;
+                    }
+                    if &source[name.byte_range()] == "process"
+                        || (global_object && name.child_by_field_name("index").is_some())
+                    {
+                        result.process_unmodified = false;
+                        // Setting the exit status cannot rewrite argv or env.
+                        if &source[written.byte_range()] != "process.exitCode" {
+                            result.process_inputs_unmodified = false;
+                        }
                     }
                     if matches!(
                         name.kind(),
@@ -333,13 +389,133 @@ impl<'tree, 'source> JsBindings<'tree, 'source> {
         nearest
     }
 
-    fn literal(&self, reference: tree_sitter::Node<'_>) -> Option<&'source str> {
-        let binding = &self.bindings[self.resolve(reference)?];
-        let value = binding.value?;
-        if value.end_byte() > reference.start_byte() {
-            return None;
+    fn shadows_global(&self, reference: tree_sitter::Node<'_>) -> bool {
+        let name = &self.source[reference.byte_range()];
+        let mut ancestor = reference.parent();
+        while let Some(scope) = ancestor {
+            if scope.kind() == "with_statement"
+                || self.bindings.iter().any(|binding| {
+                    binding.scope == scope && &self.source[binding.name.byte_range()] == name
+                })
+            {
+                return true;
+            }
+            ancestor = scope.parent();
         }
-        js_plain_string(value, self.source)
+        false
+    }
+
+    fn const_value(&self, reference: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'tree>> {
+        let value = self.bindings[self.resolve(reference)?].value?;
+        (value.end_byte() <= reference.start_byte()).then_some(value)
+    }
+
+    fn literal(&self, reference: tree_sitter::Node<'_>) -> Option<&'source str> {
+        js_plain_string(self.const_value(reference)?, self.source)
+    }
+
+    fn input_source(
+        &self,
+        node: tree_sitter::Node<'tree>,
+        depth: usize,
+        budget: &mut usize,
+    ) -> InputSource {
+        use InputSource::*;
+        if depth >= 10 || *budget == 0 || node.has_error() {
+            return Unknown;
+        }
+        *budget -= 1;
+        let src = self.source;
+        let mut classify = |n| self.input_source(n, depth + 1, budget);
+        match node.kind() {
+            "identifier" => self.const_value(node).map_or(Unknown, classify),
+            "string" | "number" => Internal,
+            "parenthesized_expression" | "template_substitution" => {
+                node.named_child(0).map_or(Unknown, classify)
+            }
+            "template_string" => {
+                let mut cursor = node.walk();
+                let source = node
+                    .named_children(&mut cursor)
+                    .filter(|n| n.kind() == "template_substitution")
+                    .map(classify)
+                    .max()
+                    .unwrap_or(Internal);
+                source
+            }
+            "binary_expression"
+                if node
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| matches!(&src[op.byte_range()], "+" | "??" | "||")) =>
+            {
+                node.child_by_field_name("left")
+                    .map_or(Unknown, &mut classify)
+                    .max(node.child_by_field_name("right").map_or(Unknown, classify))
+            }
+            "member_expression" | "subscript_expression" => {
+                let Some(obj) = node.child_by_field_name("object") else {
+                    return Unknown;
+                };
+                let name = &src[obj.byte_range()];
+                if matches!(name, "req" | "request" | "ctx.request" | "ctx")
+                    && node.child_by_field_name("property").is_some_and(|p| {
+                        matches!(
+                            &src[p.byte_range()],
+                            "query"
+                                | "body"
+                                | "params"
+                                | "url"
+                                | "headers"
+                                | "cookies"
+                                | "originalUrl"
+                        )
+                    })
+                {
+                    return Request;
+                }
+                if matches!(name, "process.env" | "process.argv")
+                    && self.process_inputs_unmodified
+                    && obj
+                        .child_by_field_name("object")
+                        .is_some_and(|p| !self.shadows_global(p))
+                {
+                    if name == "process.env"
+                        && (node.kind() == "member_expression"
+                            || node
+                                .child_by_field_name("index")
+                                .is_some_and(|v| js_plain_string(v, src).is_some()))
+                    {
+                        return Environment;
+                    }
+                    if name == "process.argv"
+                        && node
+                            .child_by_field_name("index")
+                            .is_some_and(|v| v.kind() == "number")
+                    {
+                        return Cli;
+                    }
+                }
+                // An arbitrary member or dynamic index isn't known just
+                // because the receiver is a literal or a configuration value.
+                classify(obj)
+                    .max(Unknown)
+                    .max(node.child_by_field_name("index").map_or(Internal, classify))
+            }
+            "call_expression" | "new_expression" => {
+                let mut source = node
+                    .child_by_field_name("function")
+                    .map_or(Unknown, &mut classify)
+                    .max(Unknown);
+                if let Some(args) = node.child_by_field_name("arguments") {
+                    let mut cursor = args.walk();
+                    for arg in args.named_children(&mut cursor) {
+                        source = source.max(classify(arg));
+                    }
+                }
+                source
+            }
+            _ => Unknown,
+        }
     }
 
     fn model_input(&self, expression: tree_sitter::Node<'_>, depth: usize) -> bool {
@@ -502,7 +678,56 @@ fn js_plain_string<'source>(node: tree_sitter::Node, source: &'source str) -> Op
     (!inner.contains('\\') && !inner.chars().any(char::is_control)).then_some(inner)
 }
 
-fn js_fixed_origin_template(node: tree_sitter::Node, bindings: &JsBindings<'_, '_>) -> bool {
+// Follow only immutable, already initialized bindings. A value used as the
+// left side of `+` must fix the authority *before* the unknown suffix.
+fn js_fixed_destination<'tree>(
+    mut node: tree_sitter::Node<'tree>,
+    bindings: &JsBindings<'tree, '_>,
+) -> bool {
+    let mut complete = true;
+    loop {
+        match node.kind() {
+            "identifier" => {
+                let Some(value) = bindings.const_value(node) else {
+                    return false;
+                };
+                node = value;
+            }
+            "binary_expression"
+                if node
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| &bindings.source[op.byte_range()] == "+") =>
+            {
+                let Some(left) = node.child_by_field_name("left") else {
+                    return false;
+                };
+                // ORIGIN + "/path/" + id fixes the boundary in the second
+                // operand. Never infer one from a later, dynamic operand.
+                if node
+                    .child_by_field_name("right")
+                    .and_then(|r| js_plain_string(r, bindings.source))
+                    .is_some_and(|s| s.starts_with(['/', '?', '#']))
+                {
+                    let base = if left.kind() == "identifier" {
+                        bindings.literal(left)
+                    } else {
+                        js_plain_string(left, bindings.source)
+                    };
+                    if base.is_some_and(|s| js_complete_authority(s, true)) {
+                        return true;
+                    }
+                }
+                complete = false;
+                node = left;
+            }
+            "string" | "template_string" if value_is_static_string(node) => {
+                return js_plain_string(node, bindings.source)
+                    .is_some_and(|text| complete || js_complete_authority(text, false));
+            }
+            "template_string" => break,
+            _ => return false,
+        }
+    }
     let mut prefix = String::new();
     let mut cursor = node.walk();
     for part in node.named_children(&mut cursor) {
@@ -526,22 +751,27 @@ fn js_fixed_origin_template(node: tree_sitter::Node, bindings: &JsBindings<'_, '
             _ => return false,
         }
     }
-    js_complete_authority(&prefix, true)
+    js_complete_authority(&prefix, complete)
 }
 
 fn js_complete_authority(prefix: &str, end_of_template: bool) -> bool {
-    let Some(rest) = prefix
-        .strip_prefix("https://")
-        .or_else(|| prefix.strip_prefix("http://"))
-    else {
-        return false;
-    };
     if prefix.contains('\\')
         || prefix.chars().any(char::is_whitespace)
         || prefix.chars().any(char::is_control)
     {
         return false;
     }
+    // `/api/${id}` is origin-relative; `//host` and `/${input}` are not
+    // evidence of containment (the latter may acquire a second slash).
+    if let Some(path) = prefix.strip_prefix('/') {
+        return !path.is_empty() && !path.starts_with('/');
+    }
+    let Some(rest) = prefix
+        .strip_prefix("https://")
+        .or_else(|| prefix.strip_prefix("http://"))
+    else {
+        return false;
+    };
     // A slash/query/fragment delimiter must end authority BEFORE unknown data:
     // `https://trusted.example${input}` can still replace/extend the host.
     let Some(end) = rest
@@ -633,7 +863,9 @@ impl_rule! {
             if node.kind() == "call_expression" {
                 if let Some(func) = node.child_by_field_name("function") {
                     let func_text = &src[func.byte_range()];
-                    if func_text == "eval" && !eval_arg_is_generated_math(node, src) {
+                    if func_text == "eval"
+                        && !node.child_by_field_name("arguments").is_some_and(eval_cannot_execute)
+                        && !eval_arg_is_generated_math(node, src) {
                         findings.push(make_finding(
                             _self.id(),
                             _self.severity(),
@@ -946,6 +1178,75 @@ impl_rule! {
 
 // ─── Rule 5: no-command-injection ────────────────────────────────────────────
 
+// Only prove a fixed executable for argv APIs. Shell mode, unknown options
+// and computed/spread keys can turn ordinary arguments back into shell text.
+fn uses_direct_argv(args: tree_sitter::Node<'_>, src: &str) -> bool {
+    let Some(options) = args.named_child(2) else {
+        return true;
+    };
+    if options.kind() != "object" {
+        return false;
+    }
+    let mut cursor = options.walk();
+    for option in options.named_children(&mut cursor) {
+        let key = match option.kind() {
+            "comment" => continue,
+            "shorthand_property_identifier" => option,
+            "pair" => match option.child_by_field_name("key") {
+                Some(key) => key,
+                None => return false,
+            },
+            _ => return false,
+        };
+        let name = match key.kind() {
+            "property_identifier" | "shorthand_property_identifier" => &src[key.byte_range()],
+            "string" => match js_plain_string(key, src) {
+                Some(name) => name,
+                None => return false,
+            },
+            _ => return false,
+        };
+        if name == "__proto__"
+            || name.contains('\\')
+            || (name == "shell"
+                && option
+                    .child_by_field_name("value")
+                    .is_none_or(|v| v.kind() != "false"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// A fixed interpreter can still execute dynamic code via e.g. -e or -c.
+// Only Node with a fixed script accepts arbitrary trailing script arguments.
+fn fixed_argv(args: tree_sitter::Node<'_>, src: &str, node_exe: bool) -> bool {
+    let Some(argv) = args.named_child(1) else {
+        return false;
+    };
+    if argv.kind() != "array" || !uses_direct_argv(args, src) {
+        return false;
+    }
+    let mut cursor = argv.walk();
+    for (i, arg) in argv
+        .named_children(&mut cursor)
+        .filter(|a| a.kind() != "comment")
+        .enumerate()
+    {
+        if !value_is_static_string(arg) {
+            return false;
+        }
+        if node_exe
+            && i == 0
+            && js_plain_string(arg, src).is_some_and(|s| !s.is_empty() && !s.starts_with('-'))
+        {
+            return true;
+        }
+    }
+    true
+}
+
 pub struct NoCommandInjection;
 
 impl_rule! {
@@ -958,6 +1259,7 @@ impl_rule! {
     fn check(_self, source, tree) {
 
         let mut findings = Vec::new();
+        let mut bindings = None;
         let dangerous_fns = [
             "exec",
             "execSync",
@@ -988,40 +1290,43 @@ impl_rule! {
                         }
                     }
 
-                    if dangerous_fns.contains(&func_name) {
-                        if let Some(args) = node.child_by_field_name("arguments") {
-                            if let Some(first_arg) = args.named_child(0) {
-                                let kind = first_arg.kind();
-                                // Flag if the argument is not a plain string literal
-                                // (template strings with substitution, identifiers, binary expressions, etc.)
-                                let is_dynamic = match kind {
-                                    "string" => false,
-                                    "template_string" => {
-                                        let mut cursor = first_arg.walk();
-                                        let has_sub = first_arg
-                                            .children(&mut cursor)
-                                            .any(|c| c.kind() == "template_substitution");
-                                        has_sub
-                                    }
-                                    _ => true,
-                                };
-
-                                if is_dynamic {
-                                    findings.push(make_finding(
-                                        _self.id(),
-                                        _self.severity(),
-                                        _self.cwe(),
-                                        &format!(
-                                            "{}() called with dynamic argument — risk of command injection",
-                                            func_name
-                                        ),
-                                        node,
-                                        src,
-                                    ));
-                                }
-                            }
+                    if !dangerous_fns.contains(&func_name) {
+                        return;
+                    }
+                    let Some(args) = node.child_by_field_name("arguments") else { return };
+                    let Some(first_arg) = args.named_child(0) else { return };
+                    if value_is_static_string(first_arg) {
+                        return;
+                    }
+                    let shell_command = matches!(func_name, "exec" | "execSync");
+                    if first_arg.kind() == "identifier"
+                        && (shell_command || fixed_argv(args, src, false))
+                        && bindings.get_or_insert_with(|| JsBindings::new(tree.root_node(), source))
+                            .literal(first_arg).is_some()
+                    {
+                        return;
+                    }
+                    if !shell_command && &src[first_arg.byte_range()] == "process.execPath"
+                        && fixed_argv(args, src, true)
+                    {
+                        let scope = bindings.get_or_insert_with(|| JsBindings::new(tree.root_node(), source));
+                        if scope.process_unmodified
+                            && !scope.bindings.iter().any(|b| &src[b.name.byte_range()] == "process")
+                        {
+                            return;
                         }
                     }
+                    findings.push(make_finding(
+                        _self.id(),
+                        _self.severity(),
+                        _self.cwe(),
+                        &format!(
+                            "{}() called with dynamic argument — risk of command injection",
+                            func_name
+                        ),
+                        node,
+                        src,
+                    ));
                 }
             }
         });
@@ -1339,6 +1644,24 @@ impl_rule! {
     fn check(_self, source, tree) {
 
         let mut findings = Vec::new();
+        let mut analysis = None;
+        let mut record = |mut finding: Finding, arg: tree_sitter::Node<'_>, op: &str| {
+            let (calls, bindings) = analysis.get_or_insert_with(|| (
+                LocalCalls::new(tree.root_node(), source), JsBindings::new(tree.root_node(), source)
+            ));
+            let origin = if calls.fixed(arg, |n| bindings.const_value(n)) {
+                finding.tags.push("fixed-helper".into());
+                InputSource::Internal
+            } else {
+                bindings.input_source(arg, 0, &mut 128)
+            };
+            origin.annotate(&mut finding);
+            if matches!(origin, InputSource::Environment | InputSource::Cli)
+                && matches!(op, "readFile" | "readFileSync" | "createReadStream" | "readdir" | "readdirSync" | "stat" | "statSync" | "access" | "accessSync") {
+                finding.tags.push("configured-read".into());
+            }
+            findings.push(finding);
+        };
         let fs_fns = [
             "readFile",
             "readFileSync",
@@ -1371,7 +1694,7 @@ impl_rule! {
                                 if (kind == "binary_expression" || kind == "template_string")
                                     && !path_arg_is_guarded(node, first_arg, src)
                                 {
-                                    findings.push(make_finding(
+                                    record(make_finding(
                                         _self.id(),
                                         _self.severity(),
                                         _self.cwe(),
@@ -1381,7 +1704,7 @@ impl_rule! {
                                         ),
                                         node,
                                         src,
-                                    ));
+                                    ), first_arg, func_name);
                                 }
                             }
                         }
@@ -1427,7 +1750,7 @@ impl_rule! {
                                     _ => false,
                                 };
                                 if is_dynamic && !path_arg_is_guarded(node, first_arg, src) {
-                                    findings.push(make_finding(
+                                    record(make_finding(
                                         _self.id(),
                                         _self.severity(),
                                         _self.cwe(),
@@ -1437,7 +1760,7 @@ impl_rule! {
                                         ),
                                         node,
                                         src,
-                                    ));
+                                    ), first_arg, func_name);
                                 }
                             }
                         }
@@ -1475,6 +1798,357 @@ pub(crate) fn is_browser_asset_path(path: &std::path::Path) -> bool {
     })
 }
 
+// Only the platform URL constructor has the WHATWG origin semantics. A
+// relative first argument may replace the base (`//host` or a backslash).
+fn js_fixed_url_object(node: tree_sitter::Node<'_>, bindings: &JsBindings<'_, '_>) -> bool {
+    let src = bindings.source;
+    let mut object = node;
+    if object.kind() == "call_expression" {
+        let Some(method) = object.child_by_field_name("function") else {
+            return false;
+        };
+        if method
+            .child_by_field_name("property")
+            .is_none_or(|p| &src[p.byte_range()] != "toString")
+            || object
+                .child_by_field_name("arguments")
+                .is_none_or(|a| a.named_child_count() != 0)
+        {
+            return false;
+        }
+        let Some(receiver) = method.child_by_field_name("object") else {
+            return false;
+        };
+        object = receiver;
+    } else if object.kind() == "member_expression" {
+        if object
+            .child_by_field_name("property")
+            .is_none_or(|p| &src[p.byte_range()] != "href")
+        {
+            return false;
+        }
+        let Some(receiver) = object.child_by_field_name("object") else {
+            return false;
+        };
+        object = receiver;
+    }
+    let constructor = match object.kind() {
+        "new_expression" => object,
+        "identifier" => {
+            let Some(init) = bindings
+                .const_value(object)
+                .filter(|v| v.kind() == "new_expression")
+            else {
+                return false;
+            };
+            // `const` does not freeze a URL. Only accept a straight-line
+            // first use in the same block; an alias can mutate .host too.
+            let Some(decl) = init.parent().and_then(|p| p.parent()) else {
+                return false;
+            };
+            let Some(block) = decl.parent() else {
+                return false;
+            };
+            if !matches!(block.kind(), "program" | "statement_block")
+                || decl.named_child_count() != 1
+            {
+                return false;
+            }
+            let mut site = node;
+            while let Some(parent) = site.parent() {
+                if parent == block {
+                    break;
+                }
+                if js_function_scope(parent)
+                    || matches!(
+                        parent.kind(),
+                        "for_statement" | "while_statement" | "do_statement" | "for_in_statement"
+                    )
+                {
+                    return false;
+                }
+                site = parent;
+            }
+            if site.prev_named_sibling() != Some(decl)
+                || decl.end_byte() > object.start_byte()
+                || src[decl.end_byte()..object.start_byte()].contains(&src[object.byte_range()])
+            {
+                return false;
+            }
+            init
+        }
+        _ => return false,
+    };
+    if !constructor
+        .child_by_field_name("constructor")
+        .is_some_and(|c| &src[c.byte_range()] == "URL" && !bindings.shadows_global(c))
+        || !bindings.url_unmodified
+    {
+        return false;
+    }
+    let Some(args) = constructor.child_by_field_name("arguments") else {
+        return false;
+    };
+    let Some(first) = args.named_child(0) else {
+        return false;
+    };
+    if args.named_child_count() == 1 {
+        return js_fixed_destination(first, bindings);
+    }
+    let Some(base) = args.named_child(1) else {
+        return false;
+    };
+    let Some(path) = js_plain_string(first, src) else {
+        return false;
+    };
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.chars().any(char::is_whitespace)
+        && js_fixed_destination(base, bindings)
+}
+
+// A selector is configuration evidence, not a sanitizer. Only follow the
+// actual flag lookup and both return branches, never a helper's spelling.
+fn cli_selector<'t>(function: tree_sitter::Node<'t>, bindings: &JsBindings<'t, '_>) -> Option<()> {
+    let src = bindings.source;
+    let params = function.child_by_field_name("parameters")?;
+    let flag = params.named_child(0)?;
+    let fallback = params.named_child(1)?;
+    let fallback = if fallback.kind() == "assignment_pattern" {
+        fallback.child_by_field_name("left")?
+    } else {
+        fallback
+    };
+    if params.named_child_count() != 2
+        || flag.kind() != "identifier"
+        || fallback.kind() != "identifier"
+    {
+        return None;
+    }
+    let body = function.child_by_field_name("body")?;
+    let mut cursor = body.walk();
+    let mut statements = body.named_children(&mut cursor).filter(|n| !n.is_extra());
+    let declaration = statements.next()?;
+    let ret = statements.next()?;
+    if statements.next().is_some()
+        || declaration.kind() != "lexical_declaration"
+        || declaration.named_child_count() != 1
+        || declaration.child(0)?.kind() != "const"
+        || ret.kind() != "return_statement"
+    {
+        return None;
+    }
+    let index = declaration.named_child(0)?;
+    let lookup = index.child_by_field_name("value")?;
+    let method = lookup.child_by_field_name("function")?;
+    let array = method.child_by_field_name("object")?;
+    let args = lookup.child_by_field_name("arguments")?;
+    if &src[method.child_by_field_name("property")?.byte_range()] != "indexOf"
+        || args.named_child_count() != 1
+        || src[args.named_child(0)?.byte_range()] != src[flag.byte_range()]
+    {
+        return None;
+    }
+    let argv = if array.kind() == "identifier" {
+        let value = bindings.const_value(array)?;
+        let slice = value.child_by_field_name("function")?;
+        if &src[slice.child_by_field_name("property")?.byte_range()] != "slice"
+            || &src[value.child_by_field_name("arguments")?.byte_range()] != "(2)"
+        {
+            return None;
+        }
+        slice.child_by_field_name("object")?
+    } else {
+        array
+    };
+    if &src[argv.byte_range()] != "process.argv"
+        || !bindings.process_inputs_unmodified
+        || bindings.shadows_global(argv.child_by_field_name("object")?)
+    {
+        return None;
+    }
+    let mut mutated = false;
+    walk_js_nodes(bindings.root, &mut |n| {
+        if n.kind() != "member_expression" {
+            return;
+        }
+        let Some(object) = n.child_by_field_name("object") else {
+            return;
+        };
+        if src[object.byte_range()] != src[array.byte_range()]
+            && &src[object.byte_range()] != "process.argv"
+        {
+            return;
+        }
+        if n.child_by_field_name("property").is_some_and(|p| {
+            matches!(
+                &src[p.byte_range()],
+                "push"
+                    | "pop"
+                    | "shift"
+                    | "unshift"
+                    | "splice"
+                    | "sort"
+                    | "reverse"
+                    | "fill"
+                    | "copyWithin"
+            )
+        }) {
+            mutated = true;
+        }
+    });
+    if mutated {
+        return None;
+    }
+    let choice = ret.named_child(0)?;
+    if choice.kind() != "ternary_expression"
+        || src[choice.child_by_field_name("alternative")?.byte_range()]
+            != src[fallback.byte_range()]
+    {
+        return None;
+    }
+    let value = choice.child_by_field_name("consequence")?;
+    let offset = value.child_by_field_name("index")?;
+    if src[value.child_by_field_name("object")?.byte_range()] != src[array.byte_range()]
+        || src[offset.child_by_field_name("left")?.byte_range()]
+            != src[index.child_by_field_name("name")?.byte_range()]
+        || &src[offset.child_by_field_name("operator")?.byte_range()] != "+"
+        || &src[offset.child_by_field_name("right")?.byte_range()] != "1"
+    {
+        return None;
+    }
+    // The presence check must not be able to run code or mutate the inputs.
+    let mut pure = true;
+    walk_js_nodes(choice.child_by_field_name("condition")?, &mut |n| {
+        pure &= matches!(
+            n.kind(),
+            "identifier"
+                | "number"
+                | "undefined"
+                | "member_expression"
+                | "property_identifier"
+                | "subscript_expression"
+                | "binary_expression"
+                | "parenthesized_expression"
+        );
+    });
+    pure.then_some(())
+}
+
+fn js_cli_destination<'t>(
+    mut node: tree_sitter::Node<'t>,
+    bindings: &JsBindings<'t, '_>,
+    calls: &LocalCalls<'t, '_>,
+) -> bool {
+    let src = bindings.source;
+    if node.kind() == "template_string" {
+        let Some(sub) = node
+            .named_child(0)
+            .filter(|s| s.kind() == "template_substitution")
+        else {
+            return false;
+        };
+        if !node.named_child(1).is_some_and(|part| {
+            part.kind() == "string_fragment" && src[part.byte_range()].starts_with(['/', '?', '#'])
+        }) {
+            return false;
+        }
+        let Some(base) = sub.named_child(0) else {
+            return false;
+        };
+        node = base;
+    }
+    if node.kind() == "identifier" {
+        let Some(init) = bindings.const_value(node) else {
+            return false;
+        };
+        node = init;
+    }
+    // Removing a trailing slash does not introduce another destination.
+    if let Some(method) = node
+        .child_by_field_name("function")
+        .filter(|f| f.kind() == "member_expression")
+    {
+        let Some(object) = method.child_by_field_name("object") else {
+            return false;
+        };
+        let Some(args) = node.child_by_field_name("arguments") else {
+            return false;
+        };
+        if method
+            .child_by_field_name("property")
+            .is_none_or(|p| &src[p.byte_range()] != "replace")
+            || args.named_child_count() != 2
+            || args
+                .named_child(0)
+                .is_none_or(|pattern| &src[pattern.byte_range()] != r"/\/$/")
+            || args.named_child(1).and_then(|n| js_plain_string(n, src)) != Some("")
+        {
+            return false;
+        }
+        node = object;
+    }
+    let (Some(callee), Some(args)) = (
+        node.child_by_field_name("function"),
+        node.child_by_field_name("arguments"),
+    ) else {
+        return false;
+    };
+    if callee.kind() != "identifier"
+        || args.named_child_count() != 2
+        || !args
+            .named_child(0)
+            .and_then(|n| js_plain_string(n, src))
+            .is_some_and(|s| s.starts_with("--") && s.len() > 2)
+        || !args
+            .named_child(1)
+            .and_then(|n| js_plain_string(n, src))
+            .is_some_and(|s| {
+                (s.starts_with("https://") || s.starts_with("http://"))
+                    && js_complete_authority(s, true)
+            })
+    {
+        return false;
+    }
+    calls
+        .definition(callee)
+        .and_then(|f| cli_selector(f, bindings))
+        .is_some()
+}
+
+// Deployment configuration is not a proof of safety. Keep it in strict,
+// and only when every fallback is itself a fixed destination.
+fn js_configured_url(node: tree_sitter::Node<'_>, bindings: &JsBindings<'_, '_>) -> bool {
+    if node.kind() != "identifier" || !bindings.process_inputs_unmodified {
+        return false;
+    }
+    let Some(mut value) = bindings.const_value(node) else {
+        return false;
+    };
+    let src = bindings.source;
+    if value.kind() == "binary_expression" {
+        if !value
+            .child_by_field_name("operator")
+            .is_some_and(|op| matches!(&src[op.byte_range()], "||" | "??"))
+            || !value
+                .child_by_field_name("right")
+                .is_some_and(|r| js_fixed_destination(r, bindings))
+        {
+            return false;
+        }
+        let Some(left) = value.child_by_field_name("left") else {
+            return false;
+        };
+        value = left;
+    }
+    value.kind() == "member_expression"
+        && value.child_by_field_name("object").is_some_and(|o| {
+            &src[o.byte_range()] == "process.env"
+                && o.child_by_field_name("object")
+                    .is_some_and(|p| !bindings.shadows_global(p))
+        })
+}
+
 pub struct NoSsrf;
 
 impl_rule! {
@@ -1509,6 +2183,7 @@ impl_rule! {
             "https.request",
         ];
         let mut bindings = None;
+        let mut calls = None;
 
 
         walk_tree(tree.root_node(), source, &mut |node, src| {
@@ -1533,33 +2208,35 @@ impl_rule! {
 
             let is_dynamic = match first_arg.kind() {
                 "string" => false,
-                "identifier" => bindings.get_or_insert_with(|| JsBindings::new(tree.root_node(), source))
-                    .literal(first_arg).is_none(),
+                "identifier" | "binary_expression" => !js_fixed_destination(
+                    first_arg,
+                    bindings.get_or_insert_with(|| JsBindings::new(tree.root_node(), source)),
+                ),
                 "object" => {
                     let arg_text = &src[first_arg.byte_range()];
                     arg_text.contains("url:")
                         && !arg_text.contains("url: \"")
                         && !arg_text.contains("url: '")
                 }
-                "template_string" => {
-                    let mut cursor = first_arg.walk();
-                    let has_sub = first_arg
-                        .children(&mut cursor)
-                        .any(|c| c.kind() == "template_substitution");
-                    has_sub && !js_fixed_origin_template(
+                "template_string" => !value_is_static_string(first_arg)
+                    && !js_fixed_destination(
                         first_arg,
                         bindings.get_or_insert_with(|| JsBindings::new(tree.root_node(), source)),
-                    )
-                }
-                "binary_expression"
-                | "member_expression"
+                    ),
+                "member_expression"
                 | "call_expression"
                 | "subscript_expression" => true,
+                "new_expression" => first_arg.child_by_field_name("constructor")
+                    .is_some_and(|c| &src[c.byte_range()] == "URL"),
                 _ => false,
             };
 
             if is_dynamic {
-                findings.push(make_finding(
+                let bindings = bindings.get_or_insert_with(|| JsBindings::new(tree.root_node(), source));
+                if js_fixed_url_object(first_arg, bindings) {
+                    return;
+                }
+                let mut finding = make_finding(
                     _self.id(),
                     _self.severity(),
                     _self.cwe(),
@@ -1569,7 +2246,22 @@ impl_rule! {
                     ),
                     node,
                     src,
-                ));
+                );
+                let calls = calls.get_or_insert_with(|| LocalCalls::new(tree.root_node(), source));
+                let origin = if js_configured_url(first_arg, bindings) {
+                    finding.tags.push("configured-url".into());
+                    InputSource::Environment
+                } else if js_cli_destination(first_arg, bindings, calls) {
+                    finding.tags.push("configured-url".into());
+                    InputSource::Cli
+                } else if calls.fixed(first_arg, |n| bindings.const_value(n)) {
+                    finding.tags.push("fixed-helper".into());
+                    InputSource::Internal
+                } else {
+                    bindings.input_source(first_arg, 0, &mut 128)
+                };
+                origin.annotate(&mut finding);
+                findings.push(finding);
             }
         });
 

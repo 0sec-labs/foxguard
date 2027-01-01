@@ -127,6 +127,81 @@ implementation decides to fire. The tier is a property of the *rule design*,
 not of a measured FP rate. The rule IDs below are the exact identifiers
 emitted in foxguard's output and match the strings in `src/rules/*.rs`.
 
+### Reporting profiles
+
+`--profile default` omits findings in recognized test sources below the scan
+root and these review checks:
+
+- `rs/no-unwrap-in-lib` and `rs/unsafe-block`. Independent operations such as
+  `rs/transmute-usage` on the very same line are still reported.
+- `rs/no-path-traversal` when tagged `path-construction` (storage or return)
+  or `options-path` (a field of a typed options parameter converted for a
+  helper, without a visible filesystem operation).
+- `js/no-ssrf` for a destination selected from `process.env` with no fallback
+  or a fixed fallback, and `bash/taint-path-traversal` when all direct calls
+  supply literal arguments and only a configurable executable could dispatch
+  to the helper. These are review judgments, not proof that configuration is safe.
+- `fixed-helper` on path and URL checks in Rust, Python and JavaScript:
+  all visible direct calls to a file-local helper supply fixed values for
+  the relevant parameters, or a simple helper returns a fixed value.
+  Mixed callers, callback escapes, ambiguous bindings and recursive cycles
+  keep the warning. Python considers private helpers and standalone scripts;
+  public Rust functions and exported JavaScript declarations stay visible.
+  This is same-file evidence, not a guarantee about other callers. Independent
+  taint findings are not filtered by these summaries.
+- `configured-url` also covers JavaScript helpers that select a named CLI
+  option from `process.argv` with a literal HTTP(S) fallback. A command-line
+  override can still change the destination. Use strict when the invoking
+  user or orchestration system isn't trusted.
+- Bash path and URL checks use argument positions shared by every observed
+  invocation of a script helper. A quoted scalar preserves later positions;
+  a glob, unquoted expansion or `"$@"` does not. Strict retains these
+  additional `fixed-helper` cases, including literal curl/wget arguments.
+- `hygiene/*` and the bundled `semgrep/cardano-haskell/partial-function`
+  and `semgrep/cardano-haskell/lazy-eval-dos` checks.
+
+`--profile strict` includes these checks. Test findings are tagged `test-code`
+and lowered to `low` unless `scan.test_code` is configured. Explicit `low` or
+`keep` includes test sources in either profile; `skip` removes them from both.
+A single-file scan does not infer test status from parent directories.
+External rules, `scan.enable_rules` and rules with `scan.severity_overrides`
+are explicit requests, not hidden by the profile. Other filters still apply.
+A smaller report is not evidence that the omitted findings were false positives.
+
+For `js/no-eval`, default groups matching locations in byte-identical files
+with the same basename. `mirror:<path>` tags and scan notices identify the
+other copies. Strict lists every location. Baselines record and match each
+path separately before grouping; taint traces are never merged across files.
+
+### Source confidence for paths and URLs
+
+`--show-confidence` displays the score. JSON and SARIF include both the
+score and a `source:*` tag. These are review priorities, **not probabilities**
+or proof that a value is safe. Severity is unchanged.
+
+| Source tag | Confidence cap | Evidence |
+|---|---:|---|
+| `source:request` | 1.00 | Recognized request fields, including aliases |
+| `source:external` | 0.95 | Standard input or a shell data source such as `curl` |
+| `source:unknown` | 0.70 | Unresolved expressions, ordinary parameters, or mixed unknown inputs |
+| `source:cli` | 0.45 | Command-line arguments, typed options, or top-level shell parameters |
+| `source:environment` | 0.40 | Environment configuration with known keys |
+| `source:internal` | 0.30 | Fixed values, including fixed helper arguments or returns |
+
+This applies to the JavaScript/TypeScript, Python and Rust `no-path-traversal`
+and `no-ssrf` checks and the two corresponding Bash taint checks. A mixed
+expression keeps the strongest recognized input. On one line, equal-severity
+findings of the same rule prefer visible operations, then higher confidence. Existing taint hop limits
+and lower scores still apply.
+
+Default moves configuration-only JavaScript and Python URL checks and
+read-only file access to strict. **No global confidence cutoff is applied**:
+writes, deletions, direct Rust file access and independent taint evidence
+remain visible. Strict is appropriate when callers can influence flags or
+deployment configuration. An explicit `--min-confidence` applies to both
+profiles; e.g. `foxguard --profile strict --min-confidence 0.7 .` excludes
+lower-scored findings across all rules, including those outside this table.
+
 ### Tier 1 — Tight (structural match on a specific shape)
 
 These rules match a very specific AST or configuration shape where a positive
@@ -210,8 +285,13 @@ context. In exchange, you get zero false negatives on the primitive itself.
 - `py/no-eval`, `py/no-pickle`, `py/no-yaml-load` — any call to `eval`,
   `pickle.loads`, `yaml.load` (without `SafeLoader`). Alias-aware via
   `ImportAliases`.
-- `rs/unsafe-block` — every `unsafe { }` block.
-- `rs/no-unwrap-in-lib` — every `.unwrap()` in a `lib.rs` target.
+- `rs/unsafe-block` — every `unsafe { }` block. An adjacent `// SAFETY:`
+  explanation makes this a low-severity review notice (`documented-unsafe`),
+  not proof of safety. Independent findings such as `transmute` keep their severity.
+- `rs/no-unwrap-in-lib` — `.unwrap()` and `.expect()` in library code,
+  except direct `write!` / `writeln!` into a visible local `String` and
+  `Regex::new` with a literal the scanner successfully compiles within its
+  limits. File writes, unknown writers, dynamic and invalid regexes still warn.
 - `php/no-eval`, `php/no-unserialize`, `php/no-preg-eval`,
   `php/no-file-inclusion` — any occurrence of the dangerous primitive.
 - `rb/no-eval` — `eval` and `instance_eval` calls. `class_eval`/`module_eval`
@@ -249,6 +329,9 @@ context to confirm. They are where most known false positives live.
   `java/taint-sql-injection`), and treats
   `ALL_CAPS` constants and numeric, boolean, date and UUID values as safe, so
   values bound to `?` placeholders never fire.
+  Python requires actual interpolation for f-strings. `EXEC`/`EXECUTE`
+  alone count as SQL only in the statement argument of a recognized database
+  call; a standalone `EXEC` string built before the call can be missed.
 - `js/no-hardcoded-secret`, `py/no-hardcoded-secret`, and the per-language
   equivalents — regex on variable names (`password`, `secret`, `api_key`,
   `token`, `auth`, `credential`, `private_key`) assigned to string literals
@@ -259,12 +342,28 @@ context to confirm. They are where most known false positives live.
   — flag dangerous DOM sinks without deciding whether the argument is
   tainted.
 - `js/no-command-injection`, `py/no-command-injection`, and the per-language
-  equivalents — flag `exec`/`spawn`/`Runtime.exec`/`os.system`/`shell=True`
-  on any argument, not only tainted ones.
+  equivalents — flag dynamic commands, not only tainted ones. JavaScript
+  recognizes literal `const` commands and direct Node `process.execPath`
+  launches with fixed arguments or a literal script. Dynamic eval arguments
+  and unknown shell options prevent the Node exemption.
 - `js/no-ssrf`, `py/no-ssrf`, `go/no-ssrf`, `rs/no-ssrf`, etc. — flag HTTP
-  client calls with any non-constant URL argument.
+  client calls with non-constant URL arguments. JavaScript also recognizes
+  a fixed `new URL` passed directly or via a first-use `const`, including
+  `.href` and `.toString()`. A dynamic first argument can replace the base.
 - `js/no-path-traversal`, `py/no-path-traversal`, etc. — flag filesystem
-  calls with path concatenation.
+  calls with path concatenation. Python checks local assignments, literal
+  f-string fields and constant `Path` expressions; a same-named variable
+  in another function is not evidence of a fixed path.
+  Rust skips direct lexical inspections like `Path::new(input).file_name()`
+  and immutable local string literals. Paths stored in a field or returned
+  directly are low-severity review notices (`path-construction`); dynamic
+  paths used for I/O or joined to other paths keep their normal severity.
+- `bash/taint-path-traversal` — a quoted scalar count after a leading `head`
+  or `tail` count option isn't a path. In scripts with a shebang, a helper's
+  leading arguments are treated as fixed when all observed calls supply
+  literal words. A literal EXIT cleanup does not invoke the helper. Arbitrary
+  indirect commands, `source`, `eval` and exported helpers block inference.
+  Calls from other files are not tracked.
 - `js/no-prototype-pollution`, `js/no-unsafe-regex` — AST patterns that
   correlate with bugs but require reviewer judgement.
 - `py/no-weak-crypto`, and `*/no-weak-crypto` family — flag `md5`, `sha1`,
@@ -278,8 +377,7 @@ context to confirm. They are where most known false positives live.
   the literal there is a fallback, not the algorithm in use.
 - `hygiene/java-weak-random` (CWE-330, low) — `new java.util.Random()` and
   `Math.random()` outside test sources. Hygiene, not a vulnerability claim:
-  it is only a problem where the value guards something. Filter the
-  `hygiene/` namespace to drop it.
+  it is only a problem where the value guards something. Included in strict.
 
 Rationale: these rules answer "is a dangerous primitive used with
 non-constant input?" Without flow analysis we cannot answer the stronger
@@ -375,10 +473,12 @@ tuned for. Every item here is verifiable in the code or the git log.
   enough. Credential-shaped values, other consumers, and mutations retain the
   finding. Test files receive no automatic credential exemption. See
   `tests/fp_secret_names.rs`.
-- **JavaScript and TypeScript fixed-origin templates.** The SSRF rule accepts
-  path or query interpolation only after it proves a complete, fixed HTTP(S)
-  authority. Literal bindings must be immutable and resolve in the closest
-  lexical scope. Dynamic authorities, mutable bindings, shadowing, and arbitrary
+- **JavaScript and TypeScript fixed destinations.** The SSRF rule accepts
+  path or query interpolation and concatenation after a fixed HTTP(S)
+  authority or an unambiguous origin-relative path such as `/api/`.
+  `//host` and `/${input}` do not establish a fixed destination. Aliases
+  must be immutable and resolve in the closest lexical scope.
+  Dynamic authorities, mutable bindings, shadowing, and arbitrary
   method calls remain reported. This does not establish redirect safety or
   runtime authorization. See `tests/js_ssrf_precision.rs`.
 
